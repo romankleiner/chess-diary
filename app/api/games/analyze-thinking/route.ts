@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getGame, getJournal, getAnalysis, getSetting, saveJournalEntry } from '@/lib/db';
+import { getGame, getGamesJournal, getAnalysis, getSetting, saveAiReview, type AiReview } from '@/lib/db';
+import { entryGameId } from '@/lib/journal-copies';
 import { buildAnalysisPrompt } from '@/lib/analysis-prompt';
 import type { PromptGrounding } from '@/lib/analysis-prompt';
 import { describePosition, formatSanLine, historyFromPgn, lastMoveText, playedMovesBefore, uciLineToSan } from '@/lib/position-facts';
@@ -184,9 +185,11 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Missing gameId' }, { status: 400 });
     }
 
+    // This game's entries only, without their pasted images: the whole journal
+    // is tens of megabytes (almost all images), far too much to read per move.
     const [game, journalEntries, analysis, username, verbosity, model, effortSetting] = await Promise.all([
       getGame(gameId),
-      getJournal(),
+      getGamesJournal([entryGameId({ gameId })]),
       getAnalysis(gameId),
       getSetting('chesscom_username'),
       getSetting('ai_analysis_verbosity'),
@@ -203,7 +206,7 @@ export async function POST(request: NextRequest) {
     // request and entryIndex is a position in this list, so the order must be
     // identical each time (Redis doesn't promise one) or entries get skipped
     // or analysed twice.
-    const gameEntries = journalEntries.filter(e => e.gameId === gameId).sort(byTimestampThenId);
+    const gameEntries = journalEntries.filter(e => entryGameId(e) === entryGameId({ gameId })).sort(byTimestampThenId);
     if (gameEntries.length === 0) {
       return NextResponse.json({ error: 'No journal entries found for this game' }, { status: 404 });
     }
@@ -238,6 +241,8 @@ export async function POST(request: NextRequest) {
     const modelVal = model || DEFAULT_AI_MODEL;
 
     console.log(`[AI-ANALYSIS] Using verbosity: ${verbosityVal}, model: ${modelVal}`);
+
+    const loadedAt = Date.now();
 
     // Process the single entry at entryIndex
     const entry = gameEntries[entryIndex];
@@ -361,7 +366,7 @@ export async function POST(request: NextRequest) {
     // fall back to the plain prompt and skip verification.
     const positionFacts = describePosition(entry.fen);
     let grounding: PromptGrounding | undefined;
-    if (positionFacts) {
+    if (positionFacts && entry.fen) {
       const bestMove = uciLineToSan(entry.fen, moveAnalysis?.bestMove);
       const mainLine = uciLineToSan(entry.fen, moveAnalysis?.principalVariation);
       grounding = {
@@ -388,7 +393,7 @@ export async function POST(request: NextRequest) {
     console.log(`========== END PROMPT ==========\n`);
 
     if (process.env.LOG_AI_PROMPTS === '1') {
-      logPromptToFile(entry.id, prompt);
+      logPromptToFile(String(entry.id), prompt);
     }
 
     const maxTokens =
@@ -405,6 +410,7 @@ export async function POST(request: NextRequest) {
     // What happened to this entry, reported to the client so a failed move is
     // never silently passed over (it used to look identical to a success).
     let failure: { error: string; retryable: boolean } | null = null;
+    let aiReview: AiReview | null = null;
 
     // Reasoning effort: the chosen level, or the nearest one this model accepts;
     // null leaves the model at its default. Gateway models differ in the levels
@@ -433,12 +439,25 @@ export async function POST(request: NextRequest) {
       });
     };
 
+    // Where the time goes, logged once per entry: model calls, counted together.
+    let modelMs = 0;
+    let modelCalls = 0;
+    const timedAsk = async (budget: number, messages: ChatMessage[], timeoutMs: number) => {
+      const callStarted = Date.now();
+      try {
+        return await ask(budget, messages, timeoutMs);
+      } finally {
+        modelMs += Date.now() - callStarted;
+        modelCalls++;
+      }
+    };
+
     try {
       // Models known to think by default get headroom up front (thinking tokens
       // count against max_tokens).
       let tokenBudget = maxTokens + (usesThinkingByDefault(modelVal) ? THINKING_HEADROOM_TOKENS : 0);
 
-      let first = await ask(tokenBudget, [{ role: 'user', content: prompt }], Math.max(MIN_CALL_BUDGET_MS, timeLeft()));
+      let first = await timedAsk(tokenBudget, [{ role: 'user', content: prompt }], Math.max(MIN_CALL_BUDGET_MS, timeLeft()));
 
       // A reply cut off at the limit from a model we did not expect to need
       // headroom (a newer model that thinks by default): ask again, once, with
@@ -446,7 +465,7 @@ export async function POST(request: NextRequest) {
       const headroomBudget = maxTokens + THINKING_HEADROOM_TOKENS;
       if ('text' in first && first.truncated && tokenBudget < headroomBudget && timeLeft() >= MIN_RETRY_BUDGET_MS) {
         console.warn(`[AI-ANALYSIS] Entry ${entry.id}: cut off at ${tokenBudget} tokens — retrying with ${headroomBudget}`);
-        const bigger = await ask(headroomBudget, [{ role: 'user', content: prompt }], timeLeft());
+        const bigger = await timedAsk(headroomBudget, [{ role: 'user', content: prompt }], timeLeft());
         if ('text' in bigger) {
           first = bigger;
           tokenBudget = headroomBudget;
@@ -470,7 +489,7 @@ export async function POST(request: NextRequest) {
           // Only attempt the correction if there is time left to finish it and
           // still save; otherwise keep the first answer (placeholders and all).
           if (verified.invalid.length > 0 && timeLeft() >= MIN_RETRY_BUDGET_MS) {
-            const retry = await ask(
+            const retry = await timedAsk(
               tokenBudget,
               [
                 { role: 'user', content: prompt },
@@ -498,7 +517,7 @@ export async function POST(request: NextRequest) {
         console.log(aiResponse);
         console.log('');
 
-        entry.aiReview = {
+        aiReview = {
           content: aiResponse,
           timestamp: new Date().toISOString(),
           model: modelVal,
@@ -514,8 +533,19 @@ export async function POST(request: NextRequest) {
       failure = { error: error instanceof Error ? error.message : String(error), retryable: false };
     }
 
-    // Save the updated entry (only aiReview was modified)
-    await saveJournalEntry(entry);
+    // Save the review alone: `entry` is the image-free copy, so saving it whole
+    // would erase the entry's images. A failed entry is left as it was.
+    const savingAt = Date.now();
+    if (!failure && aiReview) {
+      const saved = await saveAiReview({ id: entry.id, aiReview });
+      if (!saved) failure = { error: 'The journal entry was deleted while it was being analysed', retryable: false };
+    }
+    const seconds = (ms: number) => `${(ms / 1000).toFixed(1)}s`;
+    console.log(
+      `[AI-ANALYSIS] Entry ${entry.id} timings: load ${seconds(loadedAt - startedAt)}, ` +
+        `model ${seconds(modelMs)} (${modelCalls} call${modelCalls === 1 ? '' : 's'}), ` +
+        `save ${seconds(Date.now() - savingAt)}, total ${seconds(Date.now() - startedAt)}`
+    );
 
     const completed = entryIndex + 1 >= gameEntries.length;
 

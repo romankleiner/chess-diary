@@ -52,7 +52,8 @@ vi.mock('ioredis', () => {
 process.env.REDIS_URL = 'redis://test';
 
 import {
-  JOURNAL_COPIES_REBUILD_SECONDS, deleteJournalEntry, getGamesJournal, getJournal, getJournalEntry, saveJournal, saveJournalEntry,
+  JOURNAL_COPIES_REBUILD_SECONDS, deleteJournalEntry, getGamesJournal, getJournal, getJournalEntry, saveAiReview, saveJournal,
+  saveJournalEntry,
 } from '@/lib/db';
 import { IMAGE_FIELDS, entryGameId, withoutImages } from '@/lib/journal-copies';
 
@@ -287,5 +288,49 @@ describe('getGamesJournal — copies out of step', () => {
     expect(store.strings.has(REBUILT)).toBe(false);
 
     expect((await getGamesJournal(['111'], UID)).map(e => e.id)).toEqual([1]);
+  });
+});
+
+// ─── saving an AI review ──────────────────────────────────────────────────────
+//
+// The analysis route reads a game's image-free copies, so it must save only the
+// review: saving the copy it read would erase the entry's images.
+
+describe('saveAiReview', () => {
+  const review = { content: 'Nice idea.', timestamp: '2026-12-09T20:00:00.000Z', model: 'minimax/minimax-m4' };
+
+  beforeEach(async () => {
+    await saveJournalEntry(entry(1, '111'), UID);
+    calls.length = 0;
+  });
+
+  it('adds the review to the stored entry and keeps its images', async () => {
+    expect(await saveAiReview({ id: 1, aiReview: review }, UID)).toBe(true);
+    const stored = await getJournalEntry(1, UID);
+    expect(stored.aiReview).toEqual(review);
+    expect(stored.image).toBe(IMAGE);
+    expect(stored.images).toEqual([IMAGE]);
+    expect(stored.content).toBe('thought 1');
+  });
+
+  it('puts the review in the game’s copy too', async () => {
+    await saveAiReview({ id: 1, aiReview: review }, UID);
+    expect(copies('111')['1'].aiReview).toEqual(review);
+  });
+
+  it('replaces an earlier review', async () => {
+    await saveAiReview({ id: 1, aiReview: { ...review, content: 'old' } }, UID);
+    await saveAiReview({ id: 1, aiReview: review }, UID);
+    expect((await getJournalEntry(1, UID)).aiReview.content).toBe('Nice idea.');
+  });
+
+  it('reads only that entry, not the whole journal', async () => {
+    await saveAiReview({ id: 1, aiReview: review }, UID);
+    expect(readWholeJournal()).toBe(false);
+  });
+
+  it('does nothing for an entry that no longer exists', async () => {
+    expect(await saveAiReview({ id: 99, aiReview: review }, UID)).toBe(false);
+    expect(await getJournalEntry(99, UID)).toBeNull();
   });
 });

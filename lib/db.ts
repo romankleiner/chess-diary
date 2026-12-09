@@ -126,6 +126,8 @@ export async function saveGames(games: Record<string, any>, userId?: string): Pr
 //                                               every entry: where its copy is filed
 // The journal is 98% pasted images, which the blog never shows, so the public
 // blog reads one game's copies instead of the whole journal (lib/journal-copies.ts).
+// So does the AI analysis, once per entry; it saves with saveAiReview, which
+// keeps the stored images, never by writing back the copy it read.
 // ============================================================
 
 const journalKey = (uid: string) => `chess-diary:${uid}:journal`;
@@ -157,6 +159,31 @@ export async function saveJournalEntry(entry: any, userId?: string): Promise<voi
   if (gameId) tx.hset(gameJournalKey(uid, gameId), id, JSON.stringify(withoutImages(entry)));
   tx.hset(entryGamesKey(uid), id, gameId);
   await tx.exec();
+}
+
+/** An entry's AI review, as the analysis route writes it. */
+export interface AiReview {
+  content: string;
+  timestamp: string;
+  model: string;
+  engineEval?: number;
+  engineBestMove?: string;
+}
+
+/**
+ * Record an entry's AI review. Only the review changes: it is set on the entry
+ * as stored, so whatever the caller read (e.g. an image-free copy from
+ * getGamesJournal) can't overwrite the rest. False if the entry no longer exists.
+ */
+export async function saveAiReview(
+  { id, aiReview }: { id: number; aiReview: AiReview },
+  userId?: string
+): Promise<boolean> {
+  const uid = userId || await getUserId();
+  const stored = await getJournalEntry(id, uid);
+  if (!stored) return false;
+  await saveJournalEntry({ ...stored, aiReview }, uid);
+  return true;
 }
 
 export async function deleteJournalEntry(entryId: number, userId?: string): Promise<void> {
@@ -238,15 +265,17 @@ async function ensureJournalCopies(client: Redis, uid: string): Promise<void> {
 }
 
 /**
- * The journal entries of these games, without their images: what the blog needs,
- * read without touching the rest of the journal.
+ * The journal entries of these games, without their images: what the blog and
+ * the AI analysis need, read without touching the rest of the journal. Save
+ * changes to one with a function that keeps the stored images (saveAiReview).
  */
-export async function getGamesJournal(gameIds: string[], userId: string): Promise<Omit<JournalEntry, 'image'>[]> {
+export async function getGamesJournal(gameIds: string[], userId?: string): Promise<Omit<JournalEntry, 'image'>[]> {
   if (gameIds.length === 0) return [];
+  const uid = userId || await getUserId();
   const client = getRedisClient();
-  await ensureJournalCopies(client, userId);
+  await ensureJournalCopies(client, uid);
   const pipeline = client.pipeline();
-  for (const gameId of gameIds) pipeline.hgetall(gameJournalKey(userId, gameId));
+  for (const gameId of gameIds) pipeline.hgetall(gameJournalKey(uid, gameId));
   const results = (await pipeline.exec()) ?? [];
   const entries: Omit<JournalEntry, 'image'>[] = [];
   for (const [error, raw] of results) {

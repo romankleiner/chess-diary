@@ -4,10 +4,10 @@ import { gameA, thoughtEntry, moveEntry, analysisA } from '../helpers/fixtures';
 
 vi.mock('@/lib/db', () => ({
   getGame: vi.fn(),
-  getJournal: vi.fn(),
+  getGamesJournal: vi.fn(),
   getAnalysis: vi.fn(),
   getSetting: vi.fn(),
-  saveJournalEntry: vi.fn(),
+  saveAiReview: vi.fn(),
 }));
 
 // Stub fetch once at module level so resets are clean across tests.
@@ -17,13 +17,14 @@ vi.stubGlobal('fetch', fetchMock);
 import { POST } from '@/app/api/games/analyze-thinking/route';
 import { runThinkingAnalysis } from '@/lib/thinking-analysis-client';
 import { resetModelCatalogCache } from '@/lib/model-catalog-server';
-import { getGame, getJournal, getAnalysis, getSetting, saveJournalEntry } from '@/lib/db';
+import { getGame, getGamesJournal, getAnalysis, getSetting, saveAiReview } from '@/lib/db';
 
 const mockGetGame = vi.mocked(getGame);
-const mockGetJournal = vi.mocked(getJournal);
+// The route reads only the game's image-free copies, and saves only the review.
+const mockGetJournal = vi.mocked(getGamesJournal);
 const mockGetAnalysis = vi.mocked(getAnalysis);
 const mockGetSetting = vi.mocked(getSetting);
-const mockSaveEntry = vi.mocked(saveJournalEntry);
+const mockSaveEntry = vi.mocked(saveAiReview);
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -54,7 +55,7 @@ function stubFetchFailure(status = 500) {
 beforeEach(() => {
   vi.clearAllMocks();
   fetchMock.mockReset();
-  mockSaveEntry.mockResolvedValue(undefined);
+  mockSaveEntry.mockResolvedValue(true);
   mockGetSetting.mockImplementation(async (key: string) => {
     if (key === 'chesscom_username') return 'testuser';
     if (key === 'ai_analysis_verbosity') return 'detailed';
@@ -172,14 +173,37 @@ describe('POST /api/games/analyze-thinking — aiReview persistence', () => {
     expect(saved.aiReview.timestamp).toBeTruthy();
   });
 
-  it('still calls saveJournalEntry when Anthropic returns an error (no aiReview added)', async () => {
+  it('leaves the entry untouched when Anthropic returns an error', async () => {
     stubFetchFailure();
     await POST(makeReq({ gameId: gameA.id, entryIndex: 0 }));
 
-    // Route catches the API error internally and still saves the entry
+    expect(mockSaveEntry).not.toHaveBeenCalled();
+  });
+
+  it('saves the review by entry id, never the image-free copy it read', async () => {
+    stubFetchSuccess('A comment.');
+    await POST(makeReq({ gameId: gameA.id, entryIndex: 0 }));
+
     expect(mockSaveEntry).toHaveBeenCalledOnce();
-    const saved = mockSaveEntry.mock.calls[0][0];
-    expect(saved.aiReview).toBeUndefined();
+    expect(Object.keys(mockSaveEntry.mock.calls[0][0]).sort()).toEqual(['aiReview', 'id']);
+    expect(mockSaveEntry.mock.calls[0][0].id).toBe(thoughtEntry.id);
+  });
+
+  it('reads only this game’s entries, not the whole journal', async () => {
+    stubFetchSuccess('A comment.');
+    await POST(makeReq({ gameId: gameA.id, entryIndex: 0 }));
+
+    expect(mockGetJournal).toHaveBeenCalledWith([String(gameA.id)]);
+  });
+
+  it('reports an entry deleted while it was being analysed', async () => {
+    stubFetchSuccess('A comment.');
+    mockSaveEntry.mockResolvedValue(false);
+    const body = await (await POST(makeReq({ gameId: gameA.id, entryIndex: 0 }))).json();
+
+    expect(body.entryStatus).toBe('failed');
+    expect(body.retryable).toBe(false);
+    expect(body.error).toMatch(/deleted/);
   });
 });
 
@@ -199,7 +223,7 @@ describe('POST /api/games/analyze-thinking — maxTokens by verbosity', () => {
     mockGetGame.mockResolvedValue(gameA);
     mockGetJournal.mockResolvedValue([{ ...thoughtEntry }]);
     mockGetAnalysis.mockResolvedValue(analysisA);
-    mockSaveEntry.mockResolvedValue(undefined);
+    mockSaveEntry.mockResolvedValue(true);
     mockGetSetting.mockImplementation(async (key: string) => {
       if (key === 'ai_analysis_verbosity') return verbosity;
       if (key === 'chesscom_username') return 'testuser';
@@ -238,7 +262,7 @@ describe('POST /api/games/analyze-thinking — maxTokens by verbosity', () => {
     mockGetGame.mockResolvedValue(gameA);
     mockGetJournal.mockResolvedValue([{ ...thoughtEntry }]);
     mockGetAnalysis.mockResolvedValue(analysisA);
-    mockSaveEntry.mockResolvedValue(undefined);
+    mockSaveEntry.mockResolvedValue(true);
     mockGetSetting.mockImplementation(async (key: string) => {
       if (key === 'chesscom_username') return 'testuser';
       if (key === 'ai_model') return 'claude-sonnet-4-6';
@@ -486,7 +510,7 @@ describe('POST /api/games/analyze-thinking — grounding and line verification',
       mockGetGame.mockResolvedValue({ ...gameA });
       mockGetJournal.mockResolvedValue([{ ...thoughtEntry }]);
       mockGetAnalysis.mockResolvedValue({ ...analysisA });
-      mockSaveEntry.mockResolvedValue(undefined);
+      mockSaveEntry.mockResolvedValue(true);
       mockGetSetting.mockImplementation(async (key: string) => {
         if (key === 'chesscom_username') return 'testuser';
         if (key === 'ai_analysis_verbosity') return 'detailed';
@@ -558,7 +582,7 @@ describe('POST /api/games/analyze-thinking — entry outcome', () => {
     expect(body.entryStatus).toBe('failed');
     expect(body.retryable).toBe(true);
     expect(body.error).toContain(String(status));
-    expect(mockSaveEntry.mock.calls[0][0].aiReview).toBeUndefined();
+    expect(mockSaveEntry).not.toHaveBeenCalled();
   });
 
   it.each([400, 401, 404])('reports a %i as a failure retrying cannot fix, with the service’s reason', async status => {
@@ -606,12 +630,12 @@ describe('POST /api/games/analyze-thinking — entry outcome', () => {
     expect(fetchMock.mock.calls[0][1].signal).toBeInstanceOf(AbortSignal);
   });
 
-  it('still saves the entry and keeps the run going when the AI call fails', async () => {
+  it('leaves a failed entry as it was and keeps the run going', async () => {
     fetchMock.mockResolvedValue(failureResponse(529));
     mockGetJournal.mockResolvedValue([{ ...thoughtEntry }, { ...moveEntry }]);
     const body = await (await run(0)).json();
 
-    expect(mockSaveEntry).toHaveBeenCalledOnce();
+    expect(mockSaveEntry).not.toHaveBeenCalled();
     expect(body.completed).toBe(false);
     expect(body.nextEntryIndex).toBe(1);
   });
@@ -811,7 +835,7 @@ describe('analyze-thinking — real client driving the real route', () => {
     expect(saved.get(1)!.aiReview.content).toBe('Comment 1');
     expect(saved.get(2)!.aiReview.content).toBe('Comment 2'); // got there on the retry
     expect(saved.has(3)).toBe(false); // skipped: the route returns before touching an empty entry
-    expect(saved.get(4)!.aiReview).toBeUndefined(); // failed, and now it is reported rather than silent
+    expect(saved.has(4)).toBe(false); // failed: left as it was, and reported rather than silent
 
     // 1 (first) + 2 (second: 529, then ok) + 0 (skipped) + 1 (fourth: 400, not retried)
     expect(fetchMock).toHaveBeenCalledTimes(4);
@@ -1068,8 +1092,7 @@ describe('POST /api/games/analyze-thinking — models through AI Gateway', () =>
     expect(body.entryStatus).toBe('failed');
     expect(body.retryable).toBe(false);
     expect(body.error).toMatch(/Vercel AI Gateway.*AI_GATEWAY_API_KEY/);
-    expect(mockSaveEntry).toHaveBeenCalledOnce(); // saved unchanged, like any failed entry
-    expect(mockSaveEntry.mock.calls[0][0].aiReview).toBeUndefined();
+    expect(mockSaveEntry).not.toHaveBeenCalled(); // left as it was, like any failed entry
   });
 
   it('reports running out of gateway credit as a failure not worth retrying', async () => {

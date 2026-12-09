@@ -142,7 +142,7 @@ The blog's own keys:
 chess-diary:public:blog                       — hash: shared gameId → owner userId
 chess-diary:public:blog-links                 — hash: shared gameId → JSON { token, byId }, its private link
 chess-diary:public:blog-tokens                — hash: link token → gameId
-chess-diary:{userId}:journal-by-game:{gameId} — hash: entryId → the entry without its images (the blog reads these)
+chess-diary:{userId}:journal-by-game:{gameId} — hash: entryId → the entry without its images (the blog and the AI analysis read these)
 chess-diary:{userId}:journal-games            — hash: entryId → its gameId ('' for none), for every entry
 chess-diary:{userId}:journal-copies-rebuilt   — string, 1-hour TTL: the copies were just rebuilt
 chess-diary:{userId}:directory-key            — string: the author's secret directory key
@@ -285,7 +285,8 @@ The journal keeps pasted screenshots inline as data URLs, and they are 98% of it
 
 - **Kept in step by every write.** `saveJournalEntry`, `deleteJournalEntry` and `saveJournal` (which backup restore and the debug repairs also go through) update the journal and its copies in one `MULTI` transaction. `journal-games` records where each entry's copy is filed, so an entry moved to another game, or off its game, leaves nothing behind, and `saveJournal` can drop the copies of games no longer in the journal.
 - **Built once, mended if needed — at most once an hour.** Before reading, `ensureJournalCopies` compares the number of journal entries with the number filed (`HLEN` each: two cheap commands). If they differ — the first time after this change, or if the journal was ever changed some other way — the copies are rebuilt from the whole journal, but only by a reader who wins `SET … EX 3600 NX`: nothing a reader does can make the blog read the whole journal again and again. Readers meanwhile see the copies as they are (on the very first view after deploying, a second simultaneous reader may briefly see a game without its commentary). A rebuild that fails releases the claim, so the next reader tries again.
-- **Unchanged:** the author's own pages (the journal, export, AI review) still read the whole journal, images included, since they show or need them.
+- **The AI analysis reads them too.** It ran once per journal entry and read the whole journal each time (89 MB by December 2026: several seconds per move before the model was even asked). It now reads the one game's copies. Because what it holds is image-free, it saves only the review (`saveAiReview`, which sets it on the stored entry), never the entry it read, which would erase the images. A failed entry isn't written at all.
+- **Unchanged:** the author's own journal page and the Word export still read the whole journal, images included, since they show them.
 
 ### `lib/access-log.ts`, `lib/blog-visits-server.ts`, `components/BlogVisits.tsx` — Who read the blog
 Every view of the directory (from `app/blog/page.tsx`) and of a game (from the blog-post route, which each blog page calls once) is logged for its author, and shown on the `/visitors` page.
@@ -409,7 +410,7 @@ The analysis page warns when an analysis has fewer moves than the game ("Only 0 
 ### AI Thinking Analysis
 Requires engine analysis to be completed first. Sends the player's recorded thought process, engine evaluation, best move and principal variation to the chosen model: Claude directly, or another vendor's model through Vercel AI Gateway. The model, verbosity and reasoning effort are user-configurable via Settings. Gateway models all get the thinking headroom (6,000 tokens on top of the verbosity limit), since nearly all of them reason before answering. Supports re-analysis and batching across multiple journal entries for a single game.
 
-**Time limits.** The browser (`lib/thinking-analysis-client.ts`) sends one request per journal entry.
+**Time limits.** The browser (`lib/thinking-analysis-client.ts`) sends one request per journal entry. Each request reads only that game's image-free entries (see the journal copies above) and logs one `[AI-ANALYSIS] Entry N timings:` line: load, model (with the number of calls), save and total.
 - Server side, the route runs for up to 300 s: `maxDuration`, the most Vercel allows on any plan with Fluid compute. It stops its own work at 290 s (`DEADLINE_MS`), so the answer is always clean JSON. The model call gets whatever is left; a second call (a cut-off reply, or illegal moves to correct) is skipped if under 10 s remain, and the first answer is kept.
 - Browser side, the client waits up to 310 s per request. It retries overloads, server errors and network failures up to three tries in all.
 - A timeout is never retried. That covers the model call running out of time (`timeoutResult`, `retryable: false`), Vercel's 504 at its limit, and the browser's own wait. A model that needed longer than the whole time allowed will need it again, and each try is billed. The entry is left without a comment, the run carries on, and the message suggests a lower reasoning effort or a faster model.
