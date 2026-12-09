@@ -14,7 +14,7 @@ vi.mock('@/lib/db', () => ({
 const fetchMock = vi.fn();
 vi.stubGlobal('fetch', fetchMock);
 
-import { POST } from '@/app/api/games/analyze-thinking/route';
+import { GET, POST } from '@/app/api/games/analyze-thinking/route';
 import { runThinkingAnalysis } from '@/lib/thinking-analysis-client';
 import { resetModelCatalogCache } from '@/lib/model-catalog-server';
 import { getGame, getGamesJournal, getAnalysis, getSetting, saveAiReview } from '@/lib/db';
@@ -1464,5 +1464,45 @@ describe('POST /api/games/analyze-thinking — reasoning effort', () => {
       const budgets = fetchMock.mock.calls.map(([, init]) => JSON.parse(init.body).max_tokens);
       expect(budgets).toEqual([1200, 1200 + 4000]);
     });
+  });
+});
+
+// ─── Counting the entries up front ───────────────────────────────────────────
+
+describe('GET /api/games/analyze-thinking — entry count', () => {
+  const get = (query: string) => GET(new NextRequest(`http://localhost/api/games/analyze-thinking${query}`));
+
+  it('counts the entries a run will go through, from the game’s image-free copies', async () => {
+    mockGetJournal.mockResolvedValue([
+      { ...thoughtEntry, id: 1 },
+      { ...thoughtEntry, id: 2, content: '' }, // empty: still a step of the run (skipped)
+      { ...thoughtEntry, id: 3 },
+    ]);
+    const response = await get(`?gameId=${gameA.id}`);
+    expect(await response.json()).toEqual({ total: 3 });
+    expect(mockGetJournal).toHaveBeenCalledWith([String(gameA.id)]);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it('agrees with what the analysis itself reports', async () => {
+    const entries = [{ ...thoughtEntry, id: 1 }, { ...moveEntry, id: 2, gameId: gameA.id }];
+    mockGetJournal.mockImplementation(async () => entries.map(e => ({ ...e })));
+    mockGetGame.mockResolvedValue({ ...gameA });
+    mockGetAnalysis.mockResolvedValue({ ...analysisA });
+    fetchMock.mockResolvedValue(textResponse('A comment.'));
+
+    const { total } = await (await get(`?gameId=${gameA.id}`)).json();
+    const body = await (await POST(makeReq({ gameId: gameA.id, entryIndex: 0 }))).json();
+    expect(total).toBe(body.totalEntries);
+  });
+
+  it('needs a game id', async () => {
+    expect((await get('')).status).toBe(400);
+  });
+
+  it('answers 500 when the entries cannot be read', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    mockGetJournal.mockRejectedValue(new Error('redis down'));
+    expect((await get(`?gameId=${gameA.id}`)).status).toBe(500);
   });
 });

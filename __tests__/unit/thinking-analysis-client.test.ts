@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import {
+  countThinkingEntries,
   mergeRetry,
   runThinkingAnalysis,
   summarizeRun,
@@ -380,5 +381,26 @@ describe('summarizeRun', () => {
     expect(summary.ok).toBe(false);
     expect(summary.message).toContain('AI analysis stopped: Game not found');
     expect(summary.message).toContain('2 entries were analysed');
+  });
+});
+
+// ─── the count shown before the first entry is done ──────────────────────────
+
+describe('countThinkingEntries', () => {
+  const answer = (status: number, body: unknown) =>
+    vi.fn(async () => ({ ok: status < 300, status, json: async () => body }) as Response);
+
+  it('asks the route how many entries the game has', async () => {
+    const fetchFn = answer(200, { total: 4 });
+    expect(await countThinkingEntries('game 1', fetchFn as unknown as typeof fetch)).toBe(4);
+    expect(fetchFn).toHaveBeenCalledWith('/api/games/analyze-thinking?gameId=game%201', expect.anything());
+  });
+
+  it('gives null rather than a wrong number when it cannot tell', async () => {
+    const asNull = async (fetchFn: unknown) => countThinkingEntries('g', fetchFn as typeof fetch);
+    expect(await asNull(answer(500, { error: 'x' }))).toBeNull();
+    expect(await asNull(answer(200, { total: 0 }))).toBeNull();
+    expect(await asNull(answer(200, {}))).toBeNull();
+    expect(await asNull(vi.fn(async () => { throw new TypeError('fetch failed'); }))).toBeNull();
   });
 });

@@ -4,7 +4,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import Link from 'next/link';
 import PostGameSummaryForm from '@/components/PostGameSummaryForm';
 import BlogPostModal from '@/components/BlogPostModal';
-import { mergeRetry, runThinkingAnalysis, summarizeRun } from '@/lib/thinking-analysis-client';
+import { countThinkingEntries, mergeRetry, runThinkingAnalysis, summarizeRun } from '@/lib/thinking-analysis-client';
 import { SHORT_GAME_MOVES, splitVeryShortGames } from '@/lib/game-status';
 
 interface Game {
@@ -278,6 +278,10 @@ export default function GamesPage() {
       // keeps going past an entry it can't analyse, and reports which ones failed
       // — a failed move used to be indistinguishable from a successful one.
       const onProgress = (current: number, total: number) => setThinkingProgress({ current, total });
+      // The run learns the number of entries only when the first (slow) one is
+      // done; ask for it up front so the bar says "Entry 1 of N" meanwhile.
+      const total = await countThinkingEntries(gameId);
+      if (total) onProgress(0, total);
       let result = await runThinkingAnalysis({ gameId, onProgress });
 
       if (!result.fatal && result.failures.length > 0) {
@@ -285,7 +289,7 @@ export default function GamesPage() {
           `${result.failures.length} of ${result.total} entries could not be analyzed:\n${result.failures[0].error}\n\nRetry those now?`
         );
         if (retryNow) {
-          setThinkingProgress(null);
+          onProgress(0, result.failures.length);
           const retry = await runThinkingAnalysis({
             gameId,
             indices: result.failures.map(f => f.index),

@@ -175,12 +175,30 @@ function logPromptToFile(entryId: string, prompt: string) {
   }
 }
 
-// GET endpoint to check AI thinking analysis progress
-// Note: thinking_progress is not persisted in Redis; this is a placeholder
+/**
+ * A game's journal entries in the order the analysis walks them: entryIndex is
+ * a position in this list. Only this game's entries, without their pasted
+ * images: the whole journal is tens of megabytes, almost all images.
+ * The list is rebuilt on every request and Redis doesn't promise an order, so
+ * it must be sorted the same way each time or entries get skipped or repeated.
+ */
+async function loadGameEntries(gameId: string | number) {
+  const id = entryGameId({ gameId });
+  const entries = await getGamesJournal([id]);
+  return entries.filter(e => entryGameId(e) === id).sort(byTimestampThenId);
+}
+
+// GET ?gameId=… → { total }: how many entries a run will go through, so the
+// progress bar can say "Entry 1 of N" before the first (slow) one is done.
 export async function GET(request: NextRequest) {
   const gameId = request.nextUrl.searchParams.get('gameId');
-  if (!gameId) return NextResponse.json({ current: 0, total: 0 });
-  return NextResponse.json({ current: 0, total: 0 });
+  if (!gameId) return NextResponse.json({ error: 'Missing gameId' }, { status: 400 });
+  try {
+    return NextResponse.json({ total: (await loadGameEntries(gameId)).length });
+  } catch (error) {
+    console.error('[AI-ANALYSIS] Could not count entries:', error);
+    return NextResponse.json({ error: 'Failed to count entries' }, { status: 500 });
+  }
 }
 
 export async function POST(request: NextRequest) {
@@ -195,11 +213,9 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Missing gameId' }, { status: 400 });
     }
 
-    // This game's entries only, without their pasted images: the whole journal
-    // is tens of megabytes (almost all images), far too much to read per move.
-    const [game, journalEntries, analysis, username, verbosity, model, effortSetting] = await Promise.all([
+    const [game, gameEntries, analysis, username, verbosity, model, effortSetting] = await Promise.all([
       getGame(gameId),
-      getGamesJournal([entryGameId({ gameId })]),
+      loadGameEntries(gameId),
       getAnalysis(gameId),
       getSetting('chesscom_username'),
       getSetting('ai_analysis_verbosity'),
@@ -212,11 +228,6 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Game not found' }, { status: 404 });
     }
 
-    // Get all journal entries for this game. The journal is re-read on every
-    // request and entryIndex is a position in this list, so the order must be
-    // identical each time (Redis doesn't promise one) or entries get skipped
-    // or analysed twice.
-    const gameEntries = journalEntries.filter(e => entryGameId(e) === entryGameId({ gameId })).sort(byTimestampThenId);
     if (gameEntries.length === 0) {
       return NextResponse.json({ error: 'No journal entries found for this game' }, { status: 404 });
     }

@@ -123,6 +123,25 @@ async function requestEntry(
   return { kind: 'failed', error: lastError };
 }
 
+const COUNT_TIMEOUT_MS = 5_000;
+
+/**
+ * How many entries a whole-game run will go through, or null if that can't be
+ * found out quickly. Only for the progress bar: a run doesn't depend on it.
+ */
+export async function countThinkingEntries(gameId: string, fetchFn: typeof fetch = fetch): Promise<number | null> {
+  try {
+    const response = await fetchFn(`/api/games/analyze-thinking?gameId=${encodeURIComponent(gameId)}`, {
+      signal: AbortSignal.timeout(COUNT_TIMEOUT_MS),
+    });
+    if (!response.ok) return null;
+    const total = (await response.json())?.total;
+    return typeof total === 'number' && total > 0 ? total : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Analyse a game's journal entries one request at a time. Never throws:
  * everything that went wrong is in the returned result.
