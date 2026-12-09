@@ -141,12 +141,57 @@ describe('runThinkingAnalysis — retries', () => {
     expect(result.analyzed).toBe(1);
   });
 
-  it('treats an unreadable (non-JSON) reply as a timeout and retries it', async () => {
-    const { promise, calls } = run([{ status: 504, html: 'An error occurred with your deployment' }, entry(0, 1)]);
+  it('retries an unreadable (non-JSON) error page', async () => {
+    const { promise, calls } = run([{ status: 502, html: 'Bad gateway' }, entry(0, 1)]);
     const result = await promise;
 
     expect(calls).toHaveLength(2);
     expect(result.analyzed).toBe(1);
+  });
+
+  const TIMED_OUT = 'The request timed out; try a lower reasoning effort or a faster model in Settings';
+
+  it('does not retry the platform stopping the function at its time limit (504)', async () => {
+    const { promise, calls } = run([{ status: 504, html: 'An error occurred with your deployment' }, entry(1, 2)]);
+    const result = await promise;
+
+    expect(calls.map(c => c.entryIndex)).toEqual([0]); // the total isn't known yet, so it can't go on
+    expect(sleepFn).not.toHaveBeenCalled();
+    expect(result.fatal).toBe(TIMED_OUT);
+  });
+
+  it('does not retry when its own wait runs out, and moves on to the next entry', async () => {
+    const timeout = Object.assign(new Error('The operation timed out'), { name: 'TimeoutError' });
+    const { promise, calls } = run([entry(0, 3), timeout, entry(2, 3)]);
+    const result = await promise;
+
+    expect(calls.map(c => c.entryIndex)).toEqual([0, 1, 2]);
+    expect(sleepFn).not.toHaveBeenCalled();
+    expect(result.failures).toEqual([{ index: 1, error: TIMED_OUT }]);
+    expect(result.analyzed).toBe(2);
+  });
+
+  it('waits longer than the server’s five-minute limit before giving up on a request', async () => {
+    const timeout = vi.spyOn(AbortSignal, 'timeout');
+    const { promise } = run([entry(0, 1)]);
+    await promise;
+    expect(timeout.mock.calls[0][0]).toBeGreaterThan(300_000);
+    timeout.mockRestore();
+  });
+
+  it('does not retry a timeout the server reports', async () => {
+    const timedOut = aiFailed(0, 1, {
+      retryable: false,
+      error: 'The AI request timed out after 290s; try a lower reasoning effort or a faster model in Settings',
+    });
+    const { promise, calls } = run([timedOut]);
+    const result = await promise;
+
+    expect(calls).toHaveLength(1);
+    expect(summarizeRun(result).message).toBe(
+      'AI analysis finished, but 1 of 1 entry has no AI comment: The AI request timed out after 290s; ' +
+        'try a lower reasoning effort or a faster model in Settings. Run "Analyze thinking" again to fill it in.'
+    );
   });
 
   it('does not retry an AI failure the server says cannot succeed (bad model, bad key)', async () => {

@@ -41,13 +41,19 @@ export interface GatewayChatRequest {
   timeoutMs: number;
   /** For log lines, e.g. "entry 42". */
   logLabel: string;
+  /** Reasoning effort, one the model accepts (see effortToSend); omitted means the model's default. */
+  effort?: string | null;
   fetchFn?: typeof fetch;
 }
 
-/** What to do about an error the user can fix, added to the message. */
-function errorHint(status: number): string {
+/**
+ * What to do about an error the user can fix, added to the message. A 403 can
+ * also mean the model isn't on the free tier, which the gateway explains
+ * itself, so for a 403 the credential hint is only added when it gave no reason.
+ */
+function errorHint(status: number, detail: string): string {
   if (status === 402) return ' (add credit under AI Gateway in the Vercel dashboard)';
-  if (status === 401 || status === 403) {
+  if (status === 401 || (status === 403 && !detail)) {
     return ' (check AI_GATEWAY_API_KEY; locally, `vercel env pull` renews an expired token)';
   }
   return '';
@@ -60,7 +66,7 @@ function errorHint(status: number): string {
  * credential).
  */
 export async function callGatewayChat(request: GatewayChatRequest): Promise<ChatResult> {
-  const { model, maxTokens, messages, credential, timeoutMs, logLabel, fetchFn = fetch } = request;
+  const { model, maxTokens, messages, credential, timeoutMs, logLabel, effort, fetchFn = fetch } = request;
   try {
     const response = await fetchFn(CHAT_URL, {
       method: 'POST',
@@ -68,7 +74,12 @@ export async function callGatewayChat(request: GatewayChatRequest): Promise<Chat
         'Content-Type': 'application/json',
         Authorization: `Bearer ${credential}`,
       },
-      body: JSON.stringify({ model, max_tokens: maxTokens, messages }),
+      body: JSON.stringify({
+        model,
+        max_tokens: maxTokens,
+        messages,
+        ...(effort ? { reasoning: { effort } } : {}),
+      }),
       signal: AbortSignal.timeout(timeoutMs),
     });
 
@@ -84,7 +95,7 @@ export async function callGatewayChat(request: GatewayChatRequest): Promise<Chat
         // not JSON: fall through with just the status
       }
       return {
-        error: `AI Gateway returned ${response.status}${detail ? `: ${detail}` : ''}${errorHint(response.status)}`,
+        error: `AI Gateway returned ${response.status}${detail ? `: ${detail}` : ''}${errorHint(response.status, detail)}`,
         retryable: response.status === 408 || response.status === 429 || response.status >= 500,
       };
     }
@@ -111,13 +122,32 @@ export async function callGatewayChat(request: GatewayChatRequest): Promise<Chat
     }
     return { text, truncated };
   } catch (error) {
-    const timedOut = error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError');
+    const timedOut = isTimeout(error);
     console.error(`[AI-ANALYSIS] ${timedOut ? 'Timed out' : 'Request failed'} for ${logLabel}:`, error);
+    if (timedOut) return timeoutResult(timeoutMs);
     return {
-      error: timedOut
-        ? `The AI request timed out after ${Math.round(timeoutMs / 1000)}s`
-        : `Could not reach AI Gateway: ${error instanceof Error ? error.message : String(error)}`,
+      error: `Could not reach AI Gateway: ${error instanceof Error ? error.message : String(error)}`,
       retryable: true,
     };
   }
+}
+
+/** Whether a fetch failed because its AbortSignal.timeout ran out. */
+export function isTimeout(error: unknown): boolean {
+  return error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError');
+}
+
+/**
+ * A model call that ran out of time. Not worth retrying: a model that needed
+ * longer than the whole time allowed will almost certainly need it again, and
+ * each try is billed. The cure is a lower effort or a faster model.
+ */
+export function timeoutResult(timeoutMs: number): ChatResult {
+  return {
+    // No full stop: the client's summary adds one after the error.
+    error:
+      `The AI request timed out after ${Math.round(timeoutMs / 1000)}s; ` +
+      'try a lower reasoning effort or a faster model in Settings',
+    retryable: false,
+  };
 }

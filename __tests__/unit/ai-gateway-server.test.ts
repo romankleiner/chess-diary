@@ -93,6 +93,18 @@ describe('callGatewayChat — the request', () => {
     expect(init?.signal).toBeInstanceOf(AbortSignal);
   });
 
+  it('asks for a reasoning effort when given one', async () => {
+    const { fetchFn, fn } = fakeFetch(ok({ choices: [{ message: { content: 'Hi' } }] }));
+    await callGatewayChat({ ...request(fetchFn), effort: 'low' });
+    expect(JSON.parse(String(fn.mock.calls[0][1]?.body)).reasoning).toEqual({ effort: 'low' });
+  });
+
+  it('leaves the effort to the model when given none', async () => {
+    const { fetchFn, fn } = fakeFetch(ok({ choices: [{ message: { content: 'Hi' } }] }));
+    await callGatewayChat({ ...request(fetchFn), effort: null });
+    expect(JSON.parse(String(fn.mock.calls[0][1]?.body))).not.toHaveProperty('reasoning');
+  });
+
   it('reads the model list from the same gateway', () => {
     expect(GATEWAY_MODELS_URL).toBe('https://ai-gateway.vercel.sh/v1/models');
   });
@@ -145,11 +157,28 @@ describe('callGatewayChat — failures', () => {
     });
   });
 
-  it.each([401, 403])('explains a rejected credential (%i), and does not retry', async status => {
-    const { fetchFn } = fakeFetch(fail(status, errorBody('Invalid token')));
+  it('explains a rejected credential, and does not retry', async () => {
+    const { fetchFn } = fakeFetch(fail(401, errorBody('Invalid token')));
     const result = await callGatewayChat(request(fetchFn));
     expect(result).toMatchObject({ retryable: false });
     expect('error' in result && result.error).toMatch(/Invalid token.*AI_GATEWAY_API_KEY.*vercel env pull/);
+  });
+
+  it('passes on the gateway’s own reason for a 403, without blaming the credential', async () => {
+    // What the gateway says when a model isn't on the free tier
+    const { fetchFn } = fakeFetch(fail(403, errorBody('Free tier users do not have access to this model.')));
+    expect(await callGatewayChat(request(fetchFn))).toEqual({
+      error: 'AI Gateway returned 403: Free tier users do not have access to this model.',
+      retryable: false,
+    });
+  });
+
+  it('suggests checking the credential for a 403 that comes with no reason', async () => {
+    const { fetchFn } = fakeFetch(fail(403, 'Forbidden'));
+    const result = await callGatewayChat(request(fetchFn));
+    expect('error' in result && result.error).toBe(
+      'AI Gateway returned 403 (check AI_GATEWAY_API_KEY; locally, `vercel env pull` renews an expired token)'
+    );
   });
 
   it.each([408, 429, 500, 503])('marks %i as worth retrying', async status => {
@@ -165,13 +194,13 @@ describe('callGatewayChat — failures', () => {
     });
   });
 
-  it('reports a timeout, worth retrying', async () => {
+  it('reports a timeout as not worth retrying, and says what to do', async () => {
     const timeout = new Error('timed out');
     timeout.name = 'TimeoutError';
     const { fetchFn } = fakeFetch(timeout);
     expect(await callGatewayChat(request(fetchFn))).toEqual({
-      error: 'The AI request timed out after 30s',
-      retryable: true,
+      error: 'The AI request timed out after 30s; try a lower reasoning effort or a faster model in Settings',
+      retryable: false,
     });
   });
 

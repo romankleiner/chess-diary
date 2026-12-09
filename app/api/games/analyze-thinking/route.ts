@@ -4,20 +4,34 @@ import { buildAnalysisPrompt } from '@/lib/analysis-prompt';
 import type { PromptGrounding } from '@/lib/analysis-prompt';
 import { describePosition, formatSanLine, historyFromPgn, lastMoveText, playedMovesBefore, uciLineToSan } from '@/lib/position-facts';
 import { buildCorrectionPrompt, verifyAndClean } from '@/lib/line-verifier';
-import { DEFAULT_AI_MODEL, isGatewayModel } from '@/lib/model-catalog';
-import { callGatewayChat, gatewayCredential, type ChatMessage, type ChatResult } from '@/lib/ai-gateway-server';
+import { DEFAULT_AI_MODEL, effortToSend, isEffortLevel, isGatewayModel } from '@/lib/model-catalog';
+import { getGatewayCatalog } from '@/lib/model-catalog-server';
+import {
+  callGatewayChat,
+  gatewayCredential,
+  isTimeout,
+  timeoutResult,
+  type ChatMessage,
+  type ChatResult,
+} from '@/lib/ai-gateway-server';
 import { Chess } from 'chess.js';
 import fs from 'fs';
 import path from 'path';
 
-// A response that needs a verification retry takes two model calls.
-export const maxDuration = 60;
+// Five minutes: the most Vercel allows on any plan with Fluid compute (the
+// default for projects created since April 2025). Reasoning models can think
+// for well over a minute, and a response that needs a verification retry takes
+// two model calls.
+export const maxDuration = 300;
 
 // Everything (journal read, model call(s), save) must finish inside maxDuration.
 // If the platform kills the function mid-call the client gets a non-JSON error
 // page, so we enforce our own deadline a few seconds earlier and always answer
-// with clean JSON the client can act on.
-const DEADLINE_MS = 55_000;
+// with clean JSON the client can act on. A call that runs out of time is not
+// retried (see timeoutResult): the cure is a lower effort or a faster model.
+// The client's own wait (REQUEST_TIMEOUT_MS in lib/thinking-analysis-client.ts)
+// must stay longer than this.
+const DEADLINE_MS = 290_000;
 const MIN_CALL_BUDGET_MS = 5_000;   // never start a call with less than this
 const MIN_RETRY_BUDGET_MS = 10_000; // skip the verification retry if less is left
 
@@ -54,7 +68,8 @@ async function callClaude(
   maxTokens: number,
   messages: ChatMessage[],
   entryId: string | number,
-  timeoutMs: number
+  timeoutMs: number,
+  effort: string | null = null
 ): Promise<ChatResult> {
   try {
     const response = await fetch('https://api.anthropic.com/v1/messages', {
@@ -68,6 +83,8 @@ async function callClaude(
         model,
         max_tokens: maxTokens,
         messages,
+        // Only for models that accept it (effortToSend checks); older ones reject the field.
+        ...(effort ? { output_config: { effort } } : {}),
       }),
       signal: AbortSignal.timeout(timeoutMs),
     });
@@ -104,12 +121,11 @@ async function callClaude(
       truncated,
     };
   } catch (error) {
-    const timedOut = error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError');
+    const timedOut = isTimeout(error);
     console.error(`[AI-ANALYSIS] ${timedOut ? 'Timed out' : 'Request failed'} for entry ${entryId}:`, error);
+    if (timedOut) return timeoutResult(timeoutMs);
     return {
-      error: timedOut
-        ? `The AI request timed out after ${Math.round(timeoutMs / 1000)}s`
-        : `Could not reach the AI service: ${error instanceof Error ? error.message : String(error)}`,
+      error: `Could not reach the AI service: ${error instanceof Error ? error.message : String(error)}`,
       retryable: true,
     };
   }
@@ -168,13 +184,14 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'Missing gameId' }, { status: 400 });
     }
 
-    const [game, journalEntries, analysis, username, verbosity, model] = await Promise.all([
+    const [game, journalEntries, analysis, username, verbosity, model, effortSetting] = await Promise.all([
       getGame(gameId),
       getJournal(),
       getAnalysis(gameId),
       getSetting('chesscom_username'),
       getSetting('ai_analysis_verbosity'),
       getSetting('ai_model'),
+      getSetting('ai_reasoning_effort'),
     ]);
 
     // Check if game exists
@@ -389,10 +406,21 @@ export async function POST(request: NextRequest) {
     // never silently passed over (it used to look identical to a success).
     let failure: { error: string; retryable: boolean } | null = null;
 
+    // Reasoning effort: the chosen level, or the nearest one this model accepts;
+    // null leaves the model at its default. Gateway models differ in the levels
+    // they accept, so their entry in the (cached) gateway list is looked up.
+    const requestedEffort = isEffortLevel(effortSetting) ? effortSetting : null;
+    const gatewayModels =
+      requestedEffort && isGatewayModel(modelVal) ? (await getGatewayCatalog()).models : [];
+    const effort = effortToSend(modelVal, requestedEffort, gatewayModels);
+    if (requestedEffort) {
+      console.log(`[AI-ANALYSIS] Effort: ${requestedEffort} requested, ${effort ?? "model's default"} sent`);
+    }
+
     // Claude goes straight to Anthropic; any other vendor's model through AI Gateway.
     const gatewayKey = isGatewayModel(modelVal) ? gatewayCredential(request.headers) : null;
     const ask = async (budget: number, messages: ChatMessage[], timeoutMs: number): Promise<ChatResult> => {
-      if (!isGatewayModel(modelVal)) return callClaude(modelVal, budget, messages, entry.id, timeoutMs);
+      if (!isGatewayModel(modelVal)) return callClaude(modelVal, budget, messages, entry.id, timeoutMs, effort);
       if (!gatewayKey) return { error: NO_GATEWAY_CREDENTIAL, retryable: false };
       return callGatewayChat({
         model: modelVal,
@@ -401,6 +429,7 @@ export async function POST(request: NextRequest) {
         credential: gatewayKey,
         timeoutMs,
         logLabel: `entry ${entry.id}`,
+        effort,
       });
     };
 

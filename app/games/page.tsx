@@ -274,7 +274,7 @@ export default function GamesPage() {
     setThinkingProgress(null);
 
     try {
-      // One request per entry. runThinkingAnalysis retries transient failures,
+      // One request per entry. runThinkingAnalysis retries transient failures (not timeouts),
       // keeps going past an entry it can't analyse, and reports which ones failed
       // — a failed move used to be indistinguishable from a successful one.
       const onProgress = (current: number, total: number) => setThinkingProgress({ current, total });

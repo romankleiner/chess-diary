@@ -1,14 +1,19 @@
 import { describe, it, expect } from 'vitest';
 import {
   DEFAULT_AI_MODEL,
+  EFFORT_LEVELS,
   FALLBACK_MODELS,
   GATEWAY_VENDORS,
   MODELS_PER_VENDOR,
   buildModelGroups,
+  claudeSupportsEffort,
   compareNewestFirst,
+  effortToSend,
   familyOf,
   formatPrice,
+  isEffortLevel,
   isGatewayModel,
+  nearestEffort,
   newerModelHint,
   normalizeModelId,
   parseGatewayModelList,
@@ -478,6 +483,119 @@ describe('parseGatewayModelList', () => {
   it('offers Google first', () => {
     expect(GATEWAY_VENDORS[0].vendor).toBe('google');
     expect(GATEWAY_VENDORS.map(v => v.vendor)).not.toContain('anthropic');
+  });
+});
+
+describe('parseGatewayModelList — effort levels', () => {
+  it('keeps the effort levels a model accepts', () => {
+    const [m] = parseGatewayModelList({
+      data: [
+        gw('minimax/minimax-m4', {
+          reasoning_options: [{ type: 'toggle' }, { type: 'effort', values: ['low', 'medium', 'high', 'xhigh', 'max'] }],
+        }),
+      ],
+    });
+    expect(m.efforts).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
+  });
+
+  it('leaves them out for a model without an effort control, or with malformed options', () => {
+    const parsed = parseGatewayModelList({
+      data: [
+        gw('mistral/a'),
+        gw('mistral/b', { reasoning_options: [{ type: 'budget_tokens' }] }),
+        gw('mistral/c', { reasoning_options: 'nope' }),
+        gw('mistral/d', { reasoning_options: [null, { type: 'effort', values: 'low' }] }),
+        gw('mistral/e', { reasoning_options: [{ type: 'effort', values: [] }] }),
+      ],
+    });
+    expect(parsed.map(m => m.efforts)).toEqual([undefined, undefined, undefined, undefined, undefined]);
+  });
+
+  it('ignores anything in the list of levels that is not a string', () => {
+    const [m] = parseGatewayModelList({
+      data: [gw('zai/glm-5.4', { reasoning_options: [{ type: 'effort', values: ['low', 3, null, 'high'] }] })],
+    });
+    expect(m.efforts).toEqual(['low', 'high']);
+  });
+});
+
+describe('reasoning effort', () => {
+  it('knows the levels Settings offers', () => {
+    expect(EFFORT_LEVELS).toEqual(['low', 'medium', 'high']);
+    expect(isEffortLevel('medium')).toBe(true);
+    expect(isEffortLevel('')).toBe(false);
+    expect(isEffortLevel('max')).toBe(false);
+    expect(isEffortLevel(null)).toBe(false);
+  });
+
+  it.each([
+    ['claude-fable-5', true],
+    ['claude-fable-5-2', true],
+    ['claude-mythos-5-2', true],
+    ['claude-opus-5-5', true],
+    ['claude-opus-4-8', true],
+    ['claude-opus-4-5-20251101', true],
+    ['claude-sonnet-5', true],
+    ['claude-sonnet-4-6', true],
+    ['claude-haiku-5-5', true],
+    ['claude-sonnet-7', true], // a future model
+    ['claude-sonnet-4-5-20250929', false],
+    ['claude-haiku-4-5-20251001', false],
+    ['claude-opus-4-1-20250805', false],
+    ['claude-sonnet-4-20250514', false], // the date must not read as a minor version
+    ['claude-3-5-sonnet-20241022', false],
+    ['google/gemini-4-neon', false],
+  ])('claudeSupportsEffort(%s) → %s', (id, supported) => {
+    expect(claudeSupportsEffort(id)).toBe(supported);
+  });
+
+  describe('nearestEffort', () => {
+    it('uses the requested level when the model has it', () => {
+      expect(nearestEffort('medium', ['low', 'medium', 'high'])).toBe('medium');
+    });
+
+    it('otherwise picks the closest, the lower one on a tie', () => {
+      expect(nearestEffort('medium', ['low', 'high', 'max'])).toBe('low'); // Kimi, GLM
+      expect(nearestEffort('high', ['low', 'medium'])).toBe('medium');
+      expect(nearestEffort('low', ['minimal', 'high'])).toBe('minimal');
+      expect(nearestEffort('medium', ['high', 'xhigh', 'max'])).toBe('high');
+    });
+
+    it('never switches reasoning off to honour a low effort', () => {
+      expect(nearestEffort('low', ['none', 'high'])).toBe('high'); // Mistral Large 4
+      expect(nearestEffort('low', ['none'])).toBeNull();
+      expect(nearestEffort('low', ['instant'])).toBeNull();
+      expect(nearestEffort('low', [])).toBeNull();
+    });
+  });
+
+  describe('effortToSend', () => {
+    const gatewayModels: ModelInfo[] = [
+      { id: 'minimax/minimax-m4', displayName: 'MiniMax M4', createdAt: null, family: 'other', efforts: ['low', 'medium', 'high', 'xhigh', 'max'] },
+      { id: 'moonshotai/kimi-k3.1-pro', displayName: 'Kimi', createdAt: null, family: 'other', efforts: ['low', 'high', 'max'] },
+      { id: 'mistral/ministral-14b', displayName: 'Ministral', createdAt: null, family: 'other' },
+    ];
+
+    it('sends nothing when no effort is chosen', () => {
+      expect(effortToSend('minimax/minimax-m4', null, gatewayModels)).toBeNull();
+      expect(effortToSend('claude-sonnet-5', undefined)).toBeNull();
+    });
+
+    it('sends the chosen level to a Claude model that accepts one, and nothing to one that does not', () => {
+      expect(effortToSend('claude-sonnet-5', 'low')).toBe('low');
+      expect(effortToSend('claude-haiku-4-5', 'low')).toBeNull();
+    });
+
+    it('sends a gateway model the nearest level it accepts', () => {
+      expect(effortToSend('minimax/minimax-m4', 'low', gatewayModels)).toBe('low');
+      expect(effortToSend('moonshotai/kimi-k3.1-pro', 'medium', gatewayModels)).toBe('low');
+    });
+
+    it('sends nothing to a gateway model without levels, or one it knows nothing about', () => {
+      expect(effortToSend('mistral/ministral-14b', 'low', gatewayModels)).toBeNull();
+      expect(effortToSend('google/gemini-4-neon', 'low', gatewayModels)).toBeNull();
+      expect(effortToSend('google/gemini-4-neon', 'low')).toBeNull();
+    });
   });
 });
 

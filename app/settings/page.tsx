@@ -5,6 +5,9 @@ import {
   DEFAULT_AI_MODEL,
   FALLBACK_MODELS,
   buildModelGroups,
+  effortToSend,
+  isEffortLevel,
+  isGatewayModel,
   newerModelHint,
   type ModelInfo,
 } from '@/lib/model-catalog';
@@ -28,6 +31,8 @@ interface Settings {
   analysis_depth?: string;
   ai_analysis_verbosity?: 'brief' | 'concise' | 'detailed' | 'extensive';
   ai_model?: string;
+  /** '' (or unset) means the model's own default. */
+  ai_reasoning_effort?: string;
   piece_notation?: PieceNotation;
 }
 
@@ -73,6 +78,23 @@ export default function SettingsPage() {
     [catalog, selectedModel]
   );
   const newerModel = useMemo(() => newerModelHint(selectedModel, catalog.models), [catalog, selectedModel]);
+
+  // What the chosen effort becomes for the chosen model, mirroring the analysis route.
+  const requestedEffort = isEffortLevel(settings.ai_reasoning_effort) ? settings.ai_reasoning_effort : null;
+  const effortNote = useMemo(() => {
+    if (!requestedEffort || catalogLoading) return null;
+    const gatewayModels = catalog.gateway?.models ?? [];
+    const sent = effortToSend(selectedModel, requestedEffort, gatewayModels);
+    const name =
+      [...catalog.models, ...gatewayModels].find(m => m.id === selectedModel)?.displayName ?? selectedModel;
+    if (sent === requestedEffort) return null;
+    if (sent) return `${name} has no "${requestedEffort}" level, so "${sent}" is used, the nearest it has.`;
+    // A gateway model missing from the list may simply not have loaded yet.
+    if (isGatewayModel(selectedModel) && !gatewayModels.some(m => m.id === selectedModel)) {
+      return `Couldn't check which effort levels ${name} accepts, so it runs at its default.`;
+    }
+    return `${name} has no effort control, so it runs at its default.`;
+  }, [catalog, catalogLoading, selectedModel, requestedEffort]);
 
   const catalogStatus = catalogLoading
     ? 'Checking for the latest models…'
@@ -342,6 +364,30 @@ export default function SettingsPage() {
               {catalogLoading ? 'Refreshing…' : 'Refresh'}
             </button>
           </div>
+        </div>
+
+        {/* AI Reasoning Effort */}
+        <div>
+          <label htmlFor="reasoning-effort" className="block text-sm font-medium mb-2">
+            AI Reasoning Effort
+          </label>
+          <select
+            id="reasoning-effort"
+            value={requestedEffort ?? ''}
+            onChange={(e) => updateSetting('ai_reasoning_effort', e.target.value)}
+            className="w-full px-3 py-2 border border-gray-300 rounded-md dark:bg-gray-700 dark:border-gray-600"
+          >
+            <option value="">Model&apos;s default</option>
+            <option value="low">Low — quickest and cheapest</option>
+            <option value="medium">Medium</option>
+            <option value="high">High — most thorough, slowest</option>
+          </select>
+          <p className="text-xs text-gray-500 mt-1">
+            How long the model thinks before it answers. Lower effort is faster and uses fewer tokens; higher effort can
+            catch more. Each move gets up to five minutes; a move that runs out of time is left without a comment rather
+            than retried, so try Low or Medium if analysis drags or times out.
+          </p>
+          {effortNote && <p className="text-xs text-amber-700 dark:text-amber-400 mt-1">{effortNote}</p>}
         </div>
 
         {/* Save Button */}

@@ -33,6 +33,8 @@ export interface ModelInfo {
   vendor?: string;
   /** Gateway models only: list price in US dollars per million tokens. */
   price?: { input: number; output: number };
+  /** Gateway models only: the reasoning effort levels it accepts ("low", "high", …), if any. */
+  efforts?: string[];
 }
 
 /**
@@ -204,6 +206,7 @@ export function parseGatewayModelList(payload: unknown): ModelInfo[] {
       released?: unknown; created?: unknown;
       modalities?: { output?: unknown };
       pricing?: { input?: unknown; output?: unknown };
+      reasoning_options?: unknown;
     } | null;
     const id = record?.id;
     if (typeof id !== 'string' || !isGatewayModel(id) || seen.has(id)) continue;
@@ -222,6 +225,7 @@ export function parseGatewayModelList(payload: unknown): ModelInfo[] {
     );
     const input = perMillionTokens(record?.pricing?.input);
     const outputPrice = perMillionTokens(record?.pricing?.output);
+    const efforts = effortValues(record?.reasoning_options);
     models.push({
       id,
       displayName: typeof record?.name === 'string' && record.name.trim() ? record.name.trim() : rest.join('/'),
@@ -229,9 +233,81 @@ export function parseGatewayModelList(payload: unknown): ModelInfo[] {
       family: 'other',
       vendor,
       ...(input !== null && outputPrice !== null ? { price: { input, output: outputPrice } } : {}),
+      ...(efforts.length ? { efforts } : {}),
     });
   }
   return models;
+}
+
+/** The effort levels in a gateway model's reasoning_options ([{ type: 'effort', values: [...] }, …]). */
+function effortValues(options: unknown): string[] {
+  if (!Array.isArray(options)) return [];
+  const effort = options.find(o => (o as { type?: unknown } | null)?.type === 'effort') as { values?: unknown } | undefined;
+  return Array.isArray(effort?.values) ? effort.values.filter((v): v is string => typeof v === 'string') : [];
+}
+
+// ─── reasoning effort ────────────────────────────────────────────────────────
+//
+// How hard a model thinks before answering. Lower is faster and cheaper; a
+// slow reasoning model at its default can take over a minute per entry, which
+// runs into the analysis route's time limit. Settings offers three levels (or
+// the model's own default); each model is sent the nearest level it accepts.
+
+export const EFFORT_LEVELS = ['low', 'medium', 'high'] as const;
+export type EffortLevel = (typeof EFFORT_LEVELS)[number];
+
+export function isEffortLevel(value: unknown): value is EffortLevel {
+  return typeof value === 'string' && (EFFORT_LEVELS as readonly string[]).includes(value);
+}
+
+/**
+ * Claude models that accept `output_config.effort`: Opus 4.5 and later, Sonnet
+ * 4.6 and later, Haiku 5 and later, Fable and Mythos. Older ones (Sonnet 4.5,
+ * Haiku 4.5, …) reject the parameter, so it must not be sent to them.
+ */
+export function claudeSupportsEffort(id: string): boolean {
+  const match = normalizeModelId(id).match(/^claude-(fable|mythos|opus|sonnet|haiku)-(\d+)(?:-(\d+))?$/);
+  if (!match) return false;
+  const [, family, major, minor = '0'] = match;
+  if (Number(major) >= 5) return true;
+  if (Number(major) !== 4) return false;
+  return (family === 'opus' && Number(minor) >= 5) || (family === 'sonnet' && Number(minor) >= 6);
+}
+
+// Levels that keep the model reasoning, weakest first. "none" is left out on
+// purpose: choosing a lower effort should never switch reasoning off entirely.
+const EFFORT_SCALE = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+
+/**
+ * The level among `supported` closest to `requested`; on a tie the lower one,
+ * since effort is usually lowered to save time. Null if none of them is a
+ * reasoning level.
+ */
+export function nearestEffort(requested: EffortLevel, supported: readonly string[]): string | null {
+  const target = EFFORT_SCALE.indexOf(requested);
+  let best: string | null = null;
+  for (const level of EFFORT_SCALE) {
+    if (!supported.includes(level)) continue;
+    const distance = Math.abs(EFFORT_SCALE.indexOf(level) - target);
+    if (best === null || distance < Math.abs(EFFORT_SCALE.indexOf(best) - target)) best = level;
+  }
+  return best;
+}
+
+/**
+ * The effort level to send with a request for `model`, or null to leave the
+ * model at its default: nothing was chosen, the model has no effort control,
+ * or (for a gateway model) we don't know which levels it accepts.
+ */
+export function effortToSend(
+  model: string,
+  requested: EffortLevel | null | undefined,
+  gatewayModels: readonly ModelInfo[] = [],
+): string | null {
+  if (!requested) return null;
+  if (!isGatewayModel(model)) return claudeSupportsEffort(model) ? requested : null;
+  const efforts = gatewayModels.find(m => m.id === model)?.efforts;
+  return efforts?.length ? nearestEffort(requested, efforts) : null;
 }
 
 /** "$3 / $15 per M tokens", or "free". */

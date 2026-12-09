@@ -16,6 +16,7 @@ vi.stubGlobal('fetch', fetchMock);
 
 import { POST } from '@/app/api/games/analyze-thinking/route';
 import { runThinkingAnalysis } from '@/lib/thinking-analysis-client';
+import { resetModelCatalogCache } from '@/lib/model-catalog-server';
 import { getGame, getJournal, getAnalysis, getSetting, saveJournalEntry } from '@/lib/db';
 
 const mockGetGame = vi.mocked(getGame);
@@ -579,13 +580,23 @@ describe('POST /api/games/analyze-thinking — entry outcome', () => {
     expect(body.error).toContain('fetch failed');
   });
 
-  it('reports a timed-out AI call as a retryable failure with a clear message', async () => {
+  it('reports a timed-out AI call as not worth retrying, and says what to do', async () => {
     fetchMock.mockRejectedValue(Object.assign(new Error('The operation timed out'), { name: 'TimeoutError' }));
     const body = await (await run()).json();
 
     expect(body.entryStatus).toBe('failed');
-    expect(body.retryable).toBe(true);
-    expect(body.error).toMatch(/timed out after \d+s/);
+    expect(body.retryable).toBe(false);
+    expect(body.error).toMatch(/^The AI request timed out after \d+s; try a lower reasoning effort or a faster model in Settings$/);
+  });
+
+  it('gives the AI call nearly five minutes', async () => {
+    const timeout = vi.spyOn(AbortSignal, 'timeout');
+    fetchMock.mockResolvedValue(textResponse('A comment.'));
+    await run();
+    const [ms] = timeout.mock.calls[0];
+    expect(ms).toBeGreaterThan(280_000);
+    expect(ms).toBeLessThanOrEqual(290_000);
+    timeout.mockRestore();
   });
 
   it('puts a deadline on the AI call so a hung request cannot outlive the function', async () => {
@@ -683,11 +694,11 @@ describe('POST /api/games/analyze-thinking — time budget', () => {
     let now = 1_000_000;
     const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
     try {
-      // The first AI call "takes" 50 s of the 55 s budget; Qh5 is illegal here.
+      // The first AI call "takes" 285 s of the 290 s budget; Qh5 is illegal here.
       fetchMock.mockResolvedValue({
         ok: true,
         json: async () => {
-          now += 50_000;
+          now += 285_000;
           return { content: [{ type: 'text', text: 'Try [[line: Qh5]].' }] };
         },
         text: async () => '',
@@ -698,6 +709,31 @@ describe('POST /api/games/analyze-thinking — time budget', () => {
       expect(fetchMock).toHaveBeenCalledTimes(1); // no correction retry
       expect(body.entryStatus).toBe('analyzed');
       expect(mockSaveEntry.mock.calls[0][0].aiReview.content).toBe('Try [illegal line removed].');
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('still does the verification retry after a slow first answer, with time to spare', async () => {
+    let now = 1_000_000;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    try {
+      // 4½ minutes for the first answer still leaves 20 s of the 290 s budget.
+      fetchMock
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => {
+            now += 270_000;
+            return { content: [{ type: 'text', text: 'Try [[line: Qh5]].' }] };
+          },
+          text: async () => '',
+        })
+        .mockResolvedValueOnce(textResponse('Try [[line: Nxe5]].'));
+
+      await POST(makeReq({ gameId: gameA.id, entryIndex: 0 }));
+
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(mockSaveEntry.mock.calls[0][0].aiReview.content).toBe('Try Nxe5.');
     } finally {
       clock.mockRestore();
     }
@@ -898,7 +934,7 @@ describe('POST /api/games/analyze-thinking — cut-off replies', () => {
       fetchMock.mockResolvedValue({
         ok: true,
         json: async () => {
-          now += 50_000;
+          now += 285_000;
           return { content: [{ type: 'text', text: 'Cut off' }], stop_reason: 'max_tokens' };
         },
         text: async () => '',
@@ -1095,5 +1131,145 @@ describe('POST /api/games/analyze-thinking — models through AI Gateway', () =>
 
     expect(call().url).toBe('https://api.anthropic.com/v1/messages');
     expect(call().headers.Authorization).toBeUndefined();
+  });
+});
+
+// ─── Reasoning effort ────────────────────────────────────────────────────────
+
+describe('POST /api/games/analyze-thinking — reasoning effort', () => {
+  const CHAT_URL = 'https://ai-gateway.vercel.sh/v1/chat/completions';
+  const MODELS_URL = 'https://ai-gateway.vercel.sh/v1/models';
+  const ANTHROPIC_URL = 'https://api.anthropic.com/v1/messages';
+
+  const gatewayEntry = (id: string, efforts?: string[]) => ({
+    id,
+    owned_by: id.split('/')[0],
+    name: id,
+    type: 'language',
+    released: 1_790_000_000,
+    modalities: { output: ['text'] },
+    pricing: { input: '0.000001', output: '0.000002' },
+    ...(efforts ? { reasoning_options: [{ type: 'effort', values: efforts }] } : {}),
+  });
+  const GATEWAY_LIST = {
+    data: [
+      gatewayEntry('minimax/minimax-m4', ['low', 'medium', 'high', 'xhigh', 'max']),
+      gatewayEntry('moonshotai/kimi-k3.1-pro', ['low', 'high', 'max']),
+      gatewayEntry('mistral/ministral-14b'),
+    ],
+  };
+
+  const savedKey = process.env.AI_GATEWAY_API_KEY;
+
+  const useSettings = (model: string, effort: string | null) =>
+    mockGetSetting.mockImplementation(async (key: string) => {
+      if (key === 'chesscom_username') return 'testuser';
+      if (key === 'ai_analysis_verbosity') return 'detailed';
+      if (key === 'ai_model') return model;
+      if (key === 'ai_reasoning_effort') return effort;
+      return null;
+    });
+
+  /** Answers by URL: the gateway's model list, its chat endpoint and Anthropic's. */
+  function serve({ modelsFail = false } = {}) {
+    fetchMock.mockImplementation(async (url: unknown) => {
+      const json = (body: unknown) => ({ ok: true, status: 200, json: async () => body, text: async () => '' });
+      if (url === MODELS_URL) {
+        if (modelsFail) throw new TypeError('fetch failed');
+        return json(GATEWAY_LIST);
+      }
+      if (url === CHAT_URL) return json({ choices: [{ message: { content: 'Fine.' }, finish_reason: 'stop' }] });
+      if (url === ANTHROPIC_URL) return json({ content: [{ type: 'text', text: 'Fine.' }] });
+      throw new Error(`unexpected fetch ${url}`);
+    });
+  }
+
+  const sent = (url: string) => {
+    const match = fetchMock.mock.calls.find(([u]) => u === url);
+    return match ? JSON.parse(match[1].body) : undefined;
+  };
+  const run = () => POST(makeReq({ gameId: gameA.id, entryIndex: 0 }));
+
+  beforeEach(() => {
+    resetModelCatalogCache();
+    process.env.AI_GATEWAY_API_KEY = 'gw-key';
+    mockGetGame.mockResolvedValue({ ...gameA });
+    mockGetJournal.mockResolvedValue([{ ...thoughtEntry }]);
+    mockGetAnalysis.mockResolvedValue({ ...analysisA });
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+  });
+  afterEach(() => {
+    if (savedKey === undefined) delete process.env.AI_GATEWAY_API_KEY;
+    else process.env.AI_GATEWAY_API_KEY = savedKey;
+    resetModelCatalogCache();
+  });
+
+  it('asks a Claude model that accepts it for the chosen effort', async () => {
+    useSettings('claude-sonnet-5', 'low');
+    serve();
+    await run();
+    expect(sent(ANTHROPIC_URL).output_config).toEqual({ effort: 'low' });
+    expect(fetchMock.mock.calls.some(([u]) => u === MODELS_URL)).toBe(false); // no need to look anything up
+  });
+
+  it('does not send an effort to an older Claude model, which would reject it', async () => {
+    useSettings('claude-haiku-4-5', 'low');
+    serve();
+    const body = await (await run()).json();
+    expect(sent(ANTHROPIC_URL)).not.toHaveProperty('output_config');
+    expect(body.entryStatus).toBe('analyzed');
+  });
+
+  it('leaves the effort to the model when none is chosen, without looking anything up', async () => {
+    useSettings('minimax/minimax-m4', '');
+    serve();
+    await run();
+    expect(sent(CHAT_URL)).not.toHaveProperty('reasoning');
+    expect(fetchMock.mock.calls.some(([u]) => u === MODELS_URL)).toBe(false);
+  });
+
+  it('sends a gateway model the chosen level when it has it', async () => {
+    useSettings('minimax/minimax-m4', 'low');
+    serve();
+    await run();
+    expect(sent(CHAT_URL).reasoning).toEqual({ effort: 'low' });
+  });
+
+  it('sends a gateway model the nearest level it has', async () => {
+    useSettings('moonshotai/kimi-k3.1-pro', 'medium');
+    serve();
+    await run();
+    expect(sent(CHAT_URL).reasoning).toEqual({ effort: 'low' });
+  });
+
+  it('sends no effort to a gateway model without levels', async () => {
+    useSettings('mistral/ministral-14b', 'low');
+    serve();
+    await run();
+    expect(sent(CHAT_URL)).not.toHaveProperty('reasoning');
+  });
+
+  it('still analyses, at the model’s default, when the gateway list cannot be fetched', async () => {
+    useSettings('minimax/minimax-m4', 'low');
+    serve({ modelsFail: true });
+    const body = await (await run()).json();
+    expect(sent(CHAT_URL)).not.toHaveProperty('reasoning');
+    expect(body.entryStatus).toBe('analyzed');
+  });
+
+  it('looks the gateway list up once, not for every entry', async () => {
+    useSettings('minimax/minimax-m4', 'high');
+    serve();
+    await run();
+    await run();
+    expect(fetchMock.mock.calls.filter(([u]) => u === MODELS_URL)).toHaveLength(1);
+    expect(fetchMock.mock.calls.filter(([u]) => u === CHAT_URL)).toHaveLength(2);
+  });
+
+  it('ignores a saved value that is not one of the levels offered', async () => {
+    useSettings('claude-sonnet-5', 'max');
+    serve();
+    await run();
+    expect(sent(ANTHROPIC_URL)).not.toHaveProperty('output_config');
   });
 });

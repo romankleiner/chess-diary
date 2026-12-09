@@ -41,8 +41,14 @@ export interface ThinkingRunOptions {
 
 const MAX_ATTEMPTS = 3;
 const RETRY_DELAYS_MS = [2_000, 6_000];
-// The server gives up on its own work at 55 s; leave room for the reply to arrive.
-const REQUEST_TIMEOUT_MS = 75_000;
+// The server gives up on its own work at 290 s (DEADLINE_MS in the route) and
+// Vercel stops it at 300 s; leave room for the reply to arrive.
+const REQUEST_TIMEOUT_MS = 310_000;
+
+// Timeouts are never retried: the model needed longer than the whole time
+// allowed, will most likely need it again, and every try is billed.
+// (No full stop: summarizeRun adds one after the error.)
+const TIMED_OUT = 'The request timed out; try a lower reasoning effort or a faster model in Settings';
 
 type EntryStatus = 'analyzed' | 'skipped' | 'failed';
 
@@ -74,9 +80,11 @@ async function requestEntry(
       });
       const data = await response.json().catch(() => null);
 
-      // A platform timeout answers with an HTML/plain-text page, not JSON.
+      // A platform error answers with an HTML/plain-text page, not JSON. A 504
+      // is Vercel stopping the function at its time limit: don't retry that.
       if (!data) {
-        lastError = `The server sent an unreadable response (HTTP ${response.status}) — most likely it timed out`;
+        if (response.status === 504) return { kind: 'failed', error: TIMED_OUT };
+        lastError = `The server sent an unreadable response (HTTP ${response.status})`;
         continue;
       }
       if (data.needsEngineAnalysis) {
@@ -105,12 +113,10 @@ async function requestEntry(
         return { kind: 'fatal', error: lastError };
       }
     } catch (error) {
-      lastError =
-        error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')
-          ? 'The request timed out'
-          : error instanceof Error
-            ? error.message
-            : String(error);
+      if (error instanceof Error && (error.name === 'TimeoutError' || error.name === 'AbortError')) {
+        return { kind: 'failed', error: TIMED_OUT };
+      }
+      lastError = error instanceof Error ? error.message : String(error);
     }
   }
 
