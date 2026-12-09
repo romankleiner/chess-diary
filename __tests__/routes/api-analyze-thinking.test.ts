@@ -985,6 +985,126 @@ describe('POST /api/games/analyze-thinking — cut-off replies', () => {
     expect(requestBody(2).max_tokens).toBe(7200);
     expect(mockSaveEntry.mock.calls[0][0].aiReview.content).toBe('Try Nxe5 now.');
   });
+
+  // A thinking model can spend the whole budget reasoning and give no answer.
+  describe('with no answer at all', () => {
+    const THINKER = 'claude-sonnet-5'; // gets the headroom up front: 1200 + 6000
+
+    beforeEach(() => useModel(THINKER));
+
+    it('asks once more with twice the room, and saves that answer', async () => {
+      fetchMock.mockResolvedValueOnce(cutOff('')).mockResolvedValueOnce(textResponse('At last, a comment.'));
+
+      const body = await (await run()).json();
+
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(requestBody(0).max_tokens).toBe(7200);
+      expect(requestBody(1).max_tokens).toBe(14400);
+      expect(body.entryStatus).toBe('analyzed');
+      expect(mockSaveEntry.mock.calls[0][0].aiReview.content).toBe('At last, a comment.');
+    });
+
+    it('never saves an empty review, and says why', async () => {
+      fetchMock.mockResolvedValue(cutOff('  \n'));
+
+      const body = await (await run()).json();
+
+      expect(fetchMock).toHaveBeenCalledTimes(2); // asked again once, not more
+      expect(mockSaveEntry).not.toHaveBeenCalled();
+      expect(body.entryStatus).toBe('failed');
+      expect(body.retryable).toBe(false);
+      expect(body.error).toBe(
+        'The model spent its whole budget of 14400 tokens thinking and gave no answer; ' +
+          'try a lower reasoning effort or another model in Settings'
+      );
+    });
+
+    it('does not ask again when too little time is left', async () => {
+      let now = 1_000_000;
+      const clock = vi.spyOn(Date, 'now').mockImplementation(() => now);
+      try {
+        fetchMock.mockResolvedValue({
+          ok: true,
+          json: async () => {
+            now += 285_000;
+            return { content: [], stop_reason: 'max_tokens' };
+          },
+          text: async () => '',
+        });
+
+        const body = await (await run()).json();
+
+        expect(fetchMock).toHaveBeenCalledTimes(1);
+        expect(body.error).toMatch(/whole budget of 7200 tokens/);
+        expect(mockSaveEntry).not.toHaveBeenCalled();
+      } finally {
+        clock.mockRestore();
+      }
+    });
+
+    it('reports the second attempt’s own error if it fails', async () => {
+      fetchMock
+        .mockResolvedValueOnce(cutOff(''))
+        .mockRejectedValueOnce(Object.assign(new Error('The operation timed out'), { name: 'TimeoutError' }));
+
+      const body = await (await run()).json();
+
+      expect(body.error).toMatch(/^The AI request timed out/);
+      expect(mockSaveEntry).not.toHaveBeenCalled();
+    });
+
+    it('treats an empty answer that was not cut off as a failure worth retrying', async () => {
+      fetchMock.mockResolvedValue(textResponse(''));
+
+      const body = await (await run()).json();
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(body.entryStatus).toBe('failed');
+      expect(body.retryable).toBe(true);
+      expect(body.error).toBe('The model returned an empty answer');
+      expect(mockSaveEntry).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('a correction that is worse than the first answer', () => {
+    beforeEach(() => {
+      useModel('claude-sonnet-5');
+      mockGetJournal.mockResolvedValue([{ ...thoughtEntry, fen: RUY_FEN, myMove: 'Bb5' }]);
+    });
+
+    it('keeps the first answer when the correction is empty', async () => {
+      fetchMock
+        .mockResolvedValueOnce(textResponse('Try [[line: Qh5]] now.')) // Qh5 is illegal here
+        .mockResolvedValueOnce(textResponse(''));
+
+      await run();
+
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(mockSaveEntry.mock.calls[0][0].aiReview.content).toBe('Try [illegal line removed] now.');
+    });
+
+    it('keeps the first answer when the correction is cut off', async () => {
+      fetchMock
+        .mockResolvedValueOnce(textResponse('Try [[line: Qh5]] now, and the plan is clear.'))
+        .mockResolvedValueOnce(cutOff('Try'));
+
+      await run();
+
+      expect(mockSaveEntry.mock.calls[0][0].aiReview.content).toBe(
+        'Try [illegal line removed] now, and the plan is clear.'
+      );
+    });
+
+    it('takes a cut-off correction when the first answer was cut off too', async () => {
+      fetchMock
+        .mockResolvedValueOnce(cutOff('Try [[line: Qh5]] and'))
+        .mockResolvedValueOnce(cutOff('Try [[line: Nxe5]] and'));
+
+      await run();
+
+      expect(mockSaveEntry.mock.calls[0][0].aiReview.content).toBe('Try Nxe5 and');
+    });
+  });
 });
 
 // ─── Other vendors' models, through Vercel AI Gateway ────────────────────────
@@ -1294,5 +1414,55 @@ describe('POST /api/games/analyze-thinking — reasoning effort', () => {
     serve();
     await run();
     expect(sent(ANTHROPIC_URL)).not.toHaveProperty('output_config');
+  });
+
+  // Room to think on top of the verbosity limit (1200 for "detailed"), scaled
+  // by the effort the model is actually sent.
+  describe('thinking room', () => {
+    it.each([
+      ['low', 1200 + 4000],
+      ['medium', 1200 + 6000],
+      ['high', 1200 + 12000],
+      ['', 1200 + 6000], // the model's default
+    ])('gives a thinking model at effort "%s" %i tokens', async (effort, budget) => {
+      useSettings('claude-sonnet-5', effort);
+      serve();
+      await run();
+      expect(sent(ANTHROPIC_URL).max_tokens).toBe(budget);
+    });
+
+    it('follows the level a gateway model is sent, not the one chosen', async () => {
+      useSettings('moonshotai/kimi-k3.1-pro', 'medium'); // Kimi has no medium: sent low
+      serve();
+      await run();
+      expect(sent(CHAT_URL).max_tokens).toBe(1200 + 4000);
+    });
+
+    it('gives the middle amount to a model that is sent no effort', async () => {
+      useSettings('mistral/ministral-14b', 'high'); // no effort levels
+      serve();
+      await run();
+      expect(sent(CHAT_URL).max_tokens).toBe(1200 + 6000);
+    });
+
+    it('gives a model that does not think by default no extra room, until a reply is cut off', async () => {
+      useSettings('claude-opus-4-6', 'low');
+      fetchMock.mockImplementation(async (url: unknown, init: RequestInit) => {
+        const { max_tokens } = JSON.parse(String(init.body));
+        expect(url).toBe(ANTHROPIC_URL);
+        return {
+          ok: true,
+          status: 200,
+          text: async () => '',
+          json: async () =>
+            max_tokens === 1200
+              ? { content: [{ type: 'text', text: 'Cut' }], stop_reason: 'max_tokens' }
+              : { content: [{ type: 'text', text: 'Whole.' }] },
+        };
+      });
+      await run();
+      const budgets = fetchMock.mock.calls.map(([, init]) => JSON.parse(init.body).max_tokens);
+      expect(budgets).toEqual([1200, 1200 + 4000]);
+    });
   });
 });

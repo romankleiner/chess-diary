@@ -48,7 +48,17 @@ const MIN_RETRY_BUDGET_MS = 10_000; // skip the verification retry if less is le
 // supports, not whether it thinks unprompted, so instead of guessing we also
 // react: if a reply is cut off at the token limit, it is asked again once with
 // the same headroom (see the POST handler).
+//
+// The headroom follows the reasoning effort the model is actually sent (after
+// mapping to the levels it accepts): more effort, more thinking. With no effort
+// sent the model thinks at its own default, which gets the middle amount.
+// It is only a ceiling: tokens are billed as used, not as allowed.
 const THINKING_HEADROOM_TOKENS = 6000;
+function thinkingHeadroom(effort: string | null): number {
+  if (effort === 'minimal' || effort === 'low') return 4000;
+  if (effort === 'high' || effort === 'xhigh' || effort === 'max') return 12000;
+  return THINKING_HEADROOM_TOKENS; // medium, or the model's default
+}
 function usesThinkingByDefault(model: string): boolean {
   return isGatewayModel(model) || /^claude-(sonnet-5|fable-5|mythos-5)/.test(model);
 }
@@ -455,14 +465,15 @@ export async function POST(request: NextRequest) {
     try {
       // Models known to think by default get headroom up front (thinking tokens
       // count against max_tokens).
-      let tokenBudget = maxTokens + (usesThinkingByDefault(modelVal) ? THINKING_HEADROOM_TOKENS : 0);
+      const headroom = thinkingHeadroom(effort);
+      let tokenBudget = maxTokens + (usesThinkingByDefault(modelVal) ? headroom : 0);
 
       let first = await timedAsk(tokenBudget, [{ role: 'user', content: prompt }], Math.max(MIN_CALL_BUDGET_MS, timeLeft()));
 
       // A reply cut off at the limit from a model we did not expect to need
       // headroom (a newer model that thinks by default): ask again, once, with
       // room to think. If that fails or there is no time, keep what we have.
-      const headroomBudget = maxTokens + THINKING_HEADROOM_TOKENS;
+      const headroomBudget = maxTokens + headroom;
       if ('text' in first && first.truncated && tokenBudget < headroomBudget && timeLeft() >= MIN_RETRY_BUDGET_MS) {
         console.warn(`[AI-ANALYSIS] Entry ${entry.id}: cut off at ${tokenBudget} tokens — retrying with ${headroomBudget}`);
         const bigger = await timedAsk(headroomBudget, [{ role: 'user', content: prompt }], timeLeft());
@@ -470,6 +481,27 @@ export async function POST(request: NextRequest) {
           first = bigger;
           tokenBudget = headroomBudget;
         }
+      }
+
+      // Cut off with no answer at all: the model spent the whole budget thinking
+      // (reasoning tokens count against it). Ask once more with twice the room,
+      // if there is time. An empty answer is never saved as a review.
+      if ('text' in first && !first.text.trim() && first.truncated && timeLeft() >= MIN_RETRY_BUDGET_MS) {
+        const doubled = tokenBudget * 2;
+        console.warn(`[AI-ANALYSIS] Entry ${entry.id}: no answer within ${tokenBudget} tokens — retrying with ${doubled}`);
+        first = await timedAsk(doubled, [{ role: 'user', content: prompt }], timeLeft());
+        tokenBudget = doubled;
+      }
+      if ('text' in first && !first.text.trim()) {
+        // (No full stop: the client's summary adds one after the error.)
+        first = first.truncated
+          ? {
+              error:
+                `The model spent its whole budget of ${tokenBudget} tokens thinking and gave no answer; ` +
+                'try a lower reasoning effort or another model in Settings',
+              retryable: false,
+            }
+          : { error: 'The model returned an empty answer', retryable: true };
       }
 
       if ('error' in first) {
@@ -499,7 +531,13 @@ export async function POST(request: NextRequest) {
               timeLeft()
             );
 
-            if ('text' in retry) {
+            // An empty correction, or one cut off when the first answer wasn't,
+            // would replace a whole answer with less: keep the first instead.
+            const usable = 'text' in retry && !!retry.text.trim() && (!retry.truncated || first.truncated);
+            if ('text' in retry && !usable) {
+              console.warn(`[AI-ANALYSIS] Entry ${entry.id}: correction was empty or cut off; keeping the first answer`);
+            }
+            if ('text' in retry && usable) {
               const retried = verifyAndClean(retry.text, entry.fen, entry.myMove, played);
               console.log(
                 `[AI-ANALYSIS] Entry ${entry.id}: retry checked ${retried.checks.length} line(s), ${retried.invalid.length} illegal`

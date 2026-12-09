@@ -444,8 +444,13 @@ export default function GamesPage() {
                   <div className="mt-2">
                     <div className="flex items-center justify-between text-sm text-gray-600 dark:text-gray-400">
                       <span>AI analyzing entries...</span>
+                      {/* current counts entries finished, so the one being worked on is the next */}
                       {thinkingProgress && thinkingProgress.total > 0 ? (
-                        <span>{thinkingProgress.current}/{thinkingProgress.total} entries</span>
+                        <span>
+                          {thinkingProgress.current >= thinkingProgress.total
+                            ? 'Finishing...'
+                            : `Entry ${thinkingProgress.current + 1} of ${thinkingProgress.total}`}
+                        </span>
                       ) : (
                         <span>Starting...</span>
                       )}
