@@ -1,13 +1,20 @@
 /**
- * The list of Claude models offered for AI analysis — pure logic, no I/O, safe
- * to import from both the server and the browser. (Fetching and caching the
- * list from Anthropic lives in lib/model-catalog-server.ts.)
+ * The list of models offered for AI analysis — pure logic, no I/O, safe to
+ * import from both the server and the browser. (Fetching and caching the lists
+ * lives in lib/model-catalog-server.ts.)
+ *
+ * Two sources:
+ * - Claude models, called directly with the Anthropic key. Their IDs look like
+ *   "claude-sonnet-5".
+ * - Other vendors' models (Google, OpenAI, DeepSeek, Qwen, …), called through
+ *   Vercel AI Gateway with one Vercel credential. Their IDs carry the vendor,
+ *   like "google/gemini-4-neon", which is how the two are told apart.
  *
  * The Settings dropdown used to be a hand-edited list that went stale whenever a
- * model shipped. Now the list comes from Anthropic's Models API; this module
- * turns that raw list into something sensible to show: newest first, grouped by
- * family, with a bounded number of older models, and graceful handling of a
- * saved choice that is no longer on the list.
+ * model shipped. Now both lists are fetched; this module turns them into
+ * something sensible to show: newest first, grouped, with a bounded number of
+ * models per group, and graceful handling of a saved choice that is no longer
+ * on the list.
  *
  * The list is refreshed automatically; the SELECTED model never is. A newer
  * model can change cost and behaviour (Sonnet 5 uses a different tokenizer, for
@@ -22,6 +29,10 @@ export interface ModelInfo {
   /** Release timestamp from the API (ISO 8601); null for the built-in fallback list. */
   createdAt: string | null;
   family: ModelFamily;
+  /** Gateway models only: who makes it ("google", "openai", …). */
+  vendor?: string;
+  /** Gateway models only: list price in US dollars per million tokens. */
+  price?: { input: number; output: number };
 }
 
 /**
@@ -44,7 +55,13 @@ export const FALLBACK_MODELS: ModelInfo[] = [
 
 // ─── identifying models ──────────────────────────────────────────────────────
 
+/** Models whose ID names a vendor ("google/gemini-4-neon") go through Vercel AI Gateway. */
+export function isGatewayModel(id: string): boolean {
+  return id.includes('/');
+}
+
 export function familyOf(id: string): ModelFamily {
+  if (isGatewayModel(id)) return 'other';
   const lower = id.toLowerCase();
   if (lower.includes('fable')) return 'fable';
   if (lower.includes('mythos')) return 'mythos';
@@ -61,6 +78,14 @@ export function familyOf(id: string): ModelFamily {
  */
 export function normalizeModelId(id: string): string {
   return id.replace(/-(\d{8}|latest)$/, '');
+}
+
+/**
+ * A short name for showing which model wrote a review:
+ * "claude-sonnet-4-20250514" → "sonnet-4", "google/gemini-4-neon" → "gemini-4-neon".
+ */
+export function shortModelName(id: string): string {
+  return normalizeModelId(id.replace(/^[^/]*\//, '')).replace(/^claude-/, '');
 }
 
 /** Numeric version parts: claude-opus-4-8 → [4, 8]; claude-3-5-sonnet-… → [3, 5]; claude-sonnet-5 → [5]. */
@@ -123,6 +148,99 @@ export function parseModelList(payload: unknown): ModelInfo[] {
   return models;
 }
 
+// ─── models from Vercel AI Gateway ───────────────────────────────────────────
+
+/**
+ * The vendors offered through the gateway, in dropdown order, with their group
+ * labels. The gateway lists about forty vendors and hundreds of models; these
+ * make the leading frontier and open-weight models. Add a line here to offer
+ * another. Anthropic is left out on purpose: Claude is called directly.
+ */
+export const GATEWAY_VENDORS: { vendor: string; label: string }[] = [
+  { vendor: 'google', label: 'Google Gemini' },
+  { vendor: 'openai', label: 'OpenAI' },
+  { vendor: 'spacexai', label: 'Grok (SpaceX AI)' },
+  { vendor: 'deepseek', label: 'DeepSeek' },
+  { vendor: 'alibaba', label: 'Qwen (Alibaba)' },
+  { vendor: 'moonshotai', label: 'Kimi (Moonshot AI)' },
+  { vendor: 'zai', label: 'GLM (Z.ai)' },
+  { vendor: 'mistral', label: 'Mistral' },
+  { vendor: 'meta', label: 'Meta' },
+  { vendor: 'minimax', label: 'MiniMax' },
+];
+
+/**
+ * Copies of a model that differ only in speed, billing or snapshot ("-fast",
+ * "-batch", "-highspeed", "-1017"), and special-purpose editions ("-code",
+ * "-legal"). The plain model is listed instead.
+ */
+const VARIANT_ID =
+  /-(fast|ultrafast|highspeed|batch|beta|exp|legal|code|contributor|non-reasoning|multi-agent)(?=-|$)|-\d{4}(?=-|$)/;
+
+/** The gateway quotes US dollars per token as a string; we show dollars per million tokens. */
+function perMillionTokens(raw: unknown): number | null {
+  if (typeof raw !== 'string' && typeof raw !== 'number') return null;
+  if (typeof raw === 'string' && !raw.trim()) return null;
+  const perToken = Number(raw);
+  return Number.isFinite(perToken) && perToken >= 0 ? Math.round(perToken * 1e10) / 1e4 : null;
+}
+
+/**
+ * Pull the usable models out of the gateway's model list ({ data: [{ id,
+ * owned_by, name, type, released, modalities, pricing, … }] }): chat models from
+ * the vendors above that answer in text, without their speed/batch/snapshot
+ * copies. Ignores anything malformed rather than failing.
+ */
+export function parseGatewayModelList(payload: unknown): ModelInfo[] {
+  const data = (payload as { data?: unknown } | null)?.data;
+  if (!Array.isArray(data)) return [];
+
+  const vendors = new Set(GATEWAY_VENDORS.map(v => v.vendor));
+  const seen = new Set<string>();
+  const models: ModelInfo[] = [];
+  for (const item of data) {
+    const record = item as {
+      id?: unknown; owned_by?: unknown; name?: unknown; type?: unknown;
+      released?: unknown; created?: unknown;
+      modalities?: { output?: unknown };
+      pricing?: { input?: unknown; output?: unknown };
+    } | null;
+    const id = record?.id;
+    if (typeof id !== 'string' || !isGatewayModel(id) || seen.has(id)) continue;
+
+    const [prefix, ...rest] = id.split('/');
+    const vendor = typeof record?.owned_by === 'string' ? record.owned_by : prefix;
+    if (!vendors.has(vendor) || record?.type !== 'language') continue;
+    // Image and video generators also take text, but can't write a review.
+    const output = record?.modalities?.output;
+    if (Array.isArray(output) && output.some(kind => kind !== 'text')) continue;
+    if (VARIANT_ID.test(rest.join('/'))) continue;
+    seen.add(id);
+
+    const released = [record?.released, record?.created].find(
+      (t): t is number => typeof t === 'number' && Number.isFinite(t)
+    );
+    const input = perMillionTokens(record?.pricing?.input);
+    const outputPrice = perMillionTokens(record?.pricing?.output);
+    models.push({
+      id,
+      displayName: typeof record?.name === 'string' && record.name.trim() ? record.name.trim() : rest.join('/'),
+      createdAt: released !== undefined ? new Date(released * 1000).toISOString() : null,
+      family: 'other',
+      vendor,
+      ...(input !== null && outputPrice !== null ? { price: { input, output: outputPrice } } : {}),
+    });
+  }
+  return models;
+}
+
+/** "$3 / $15 per M tokens", or "free". */
+export function formatPrice(price: { input: number; output: number }): string {
+  if (price.input === 0 && price.output === 0) return 'free';
+  const usd = (n: number) => `$${n >= 10 ? Math.round(n) : n.toFixed(2).replace(/\.00$/, '')}`;
+  return `${usd(price.input)} / ${usd(price.output)} per M tokens`;
+}
+
 // ─── building the dropdown ───────────────────────────────────────────────────
 
 export interface ModelOption {
@@ -153,22 +271,31 @@ const FAMILY_NOTE: Partial<Record<ModelFamily, string>> = {
 /** How many older models to keep per family, so the list stays short. */
 const PREVIOUS_PER_FAMILY = 2;
 const OTHER_LIMIT = 4;
+/** How many models to show per gateway vendor (newest first). */
+export const MODELS_PER_VENDOR = 3;
+
+/** Newest release first. Gateway IDs don't carry comparable version numbers ("qwen4-max"). */
+function compareReleasedFirst(a: ModelInfo, b: ModelInfo): number {
+  return (b.createdAt ?? '').localeCompare(a.createdAt ?? '') || b.id.localeCompare(a.id);
+}
 
 /**
- * Group the models for the dropdown: the newest of each family first, then a
- * few older ones, then anything unrecognised. A saved choice that would not
- * otherwise appear is added so the dropdown never misrepresents it.
+ * Group the models for the dropdown: Claude first (the newest of each family,
+ * then a few older ones, then anything unrecognised), then the newest few of
+ * each gateway vendor. A saved choice that would not otherwise appear is added
+ * so the dropdown never misrepresents it.
  *
- * `authoritative` is false when the list is the built-in fallback; a saved model
+ * `authoritative` / `gatewayAuthoritative` are false when that list wasn't
+ * fetched (the built-in fallback, or no gateway list at all); a saved model
  * missing from it then isn't claimed to be "no longer available".
  */
 export function buildModelGroups(
   models: ModelInfo[],
   selectedId: string | null | undefined,
-  { authoritative = true }: { authoritative?: boolean } = {},
+  { authoritative = true, gatewayAuthoritative = false }: { authoritative?: boolean; gatewayAuthoritative?: boolean } = {},
 ): ModelGroups {
   const byFamily = new Map<ModelFamily, ModelInfo[]>();
-  for (const model of [...models].sort(compareNewestFirst)) {
+  for (const model of models.filter(m => !isGatewayModel(m.id)).sort(compareNewestFirst)) {
     byFamily.set(model.family, [...(byFamily.get(model.family) ?? []), model]);
   }
 
@@ -187,10 +314,20 @@ export function buildModelGroups(
   }
   const other = (byFamily.get('other') ?? []).slice(0, OTHER_LIMIT).map(m => ({ id: m.id, label: label(m) }));
 
+  const gateway = models.filter(m => isGatewayModel(m.id)).sort(compareReleasedFirst);
+  const vendorGroups: ModelGroup[] = GATEWAY_VENDORS.map(({ vendor, label: groupLabel }) => ({
+    label: groupLabel,
+    options: gateway
+      .filter(m => m.vendor === vendor)
+      .slice(0, MODELS_PER_VENDOR)
+      .map(m => ({ id: m.id, label: m.price ? `${m.displayName} — ${formatPrice(m.price)}` : m.displayName })),
+  }));
+
   const groups: ModelGroup[] = [
-    { label: 'Current models', options: current },
-    { label: 'Previous generations', options: previous },
-    { label: 'Other models', options: other },
+    { label: 'Claude', options: current },
+    { label: 'Claude — previous generations', options: previous },
+    { label: 'Claude — other models', options: other },
+    ...vendorGroups,
   ].filter(group => group.options.length > 0);
 
   // Make sure the saved choice is selectable and described honestly.
@@ -205,6 +342,7 @@ export function buildModelGroups(
       selectedValue = match.id;
     } else {
       const known = models.find(m => normalizeModelId(m.id) === normalizeModelId(selectedId));
+      const listIsComplete = isGatewayModel(selectedId) ? gatewayAuthoritative : authoritative;
       groups.push({
         label: 'Your saved setting',
         options: [
@@ -212,7 +350,7 @@ export function buildModelGroups(
             id: selectedId,
             label: known
               ? known.displayName
-              : authoritative
+              : listIsComplete
                 ? `${selectedId} (no longer available)`
                 : `${selectedId} (saved setting)`,
           },

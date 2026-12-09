@@ -2,12 +2,18 @@ import { describe, it, expect } from 'vitest';
 import {
   DEFAULT_AI_MODEL,
   FALLBACK_MODELS,
+  GATEWAY_VENDORS,
+  MODELS_PER_VENDOR,
   buildModelGroups,
   compareNewestFirst,
   familyOf,
+  formatPrice,
+  isGatewayModel,
   newerModelHint,
   normalizeModelId,
+  parseGatewayModelList,
   parseModelList,
+  shortModelName,
   type ModelInfo,
 } from '@/lib/model-catalog';
 
@@ -187,7 +193,7 @@ describe('buildModelGroups', () => {
   it('lists the newest model of each family first, most capable family first', () => {
     const { groups } = buildModelGroups(CURRENT, null);
 
-    expect(ids(group(groups, 'Current models').options)).toEqual([
+    expect(ids(group(groups, 'Claude').options)).toEqual([
       'claude-fable-5',
       'claude-opus-4-8',
       'claude-sonnet-5',
@@ -198,7 +204,7 @@ describe('buildModelGroups', () => {
   it('keeps only the two next-newest models per family as previous generations', () => {
     const { groups } = buildModelGroups(CURRENT, null);
 
-    expect(ids(group(groups, 'Previous generations').options)).toEqual([
+    expect(ids(group(groups, 'Claude — previous generations').options)).toEqual([
       'claude-opus-4-7',
       'claude-opus-4-6', // Opus 4.5 is the third-newest, so it is left out
       'claude-sonnet-4-6',
@@ -209,7 +215,7 @@ describe('buildModelGroups', () => {
 
   it('describes each current model and marks the recommended one', () => {
     const { groups } = buildModelGroups(CURRENT, null);
-    const labels = Object.fromEntries(group(groups, 'Current models').options.map((o: any) => [o.id, o.label]));
+    const labels = Object.fromEntries(group(groups, 'Claude').options.map((o: any) => [o.id, o.label]));
 
     expect(labels['claude-fable-5']).toBe('Claude Fable 5 — most capable');
     expect(labels['claude-sonnet-5']).toBe('Claude Sonnet 5 — balanced · recommended');
@@ -218,8 +224,8 @@ describe('buildModelGroups', () => {
 
   it('shows a brand-new model at the top of its family without moving the recommendation', () => {
     const { groups } = buildModelGroups([model('claude-sonnet-6', 'Claude Sonnet 6'), ...CURRENT], null);
-    const current = group(groups, 'Current models').options;
-    const previous = group(groups, 'Previous generations').options;
+    const current = group(groups, 'Claude').options;
+    const previous = group(groups, 'Claude — previous generations').options;
 
     expect(ids(current)).toContain('claude-sonnet-6');
     expect(ids(current)).not.toContain('claude-sonnet-5');
@@ -229,18 +235,18 @@ describe('buildModelGroups', () => {
     expect(current.find((o: any) => o.id === 'claude-sonnet-6').label).not.toContain('recommended');
   });
 
-  it('puts models from an unknown family under "Other models", capped', () => {
+  it('puts models from an unknown family under "Claude — other models", capped', () => {
     const many = Array.from({ length: 6 }, (_, i) => model(`claude-nova-${i + 1}`, `Claude Nova ${i + 1}`));
     const { groups } = buildModelGroups([...CURRENT, ...many], null);
 
-    const other = group(groups, 'Other models').options;
+    const other = group(groups, 'Claude — other models').options;
     expect(other).toHaveLength(4);
     expect(other[0].id).toBe('claude-nova-6');
   });
 
   it('leaves out groups that would be empty', () => {
     const { groups } = buildModelGroups([model('claude-opus-4-8', 'Claude Opus 4.8')], null);
-    expect(groups.map(g => g.label)).toEqual(['Current models']);
+    expect(groups.map(g => g.label)).toEqual(['Claude']);
   });
 
   it('copes with an empty list', () => {
@@ -320,5 +326,241 @@ describe('newerModelHint', () => {
 
   it('does not suggest an older model to someone already ahead of the list', () => {
     expect(newerModelHint('claude-sonnet-7', CURRENT)).toBeNull();
+  });
+
+  it('suggests nothing for a gateway model, even one whose name sounds like a Claude family', () => {
+    expect(newerModelHint('google/gemini-4-neon', CURRENT)).toBeNull();
+    expect(newerModelHint('someone/sonnet-mix-1', CURRENT)).toBeNull();
+  });
+});
+
+// ─── models through Vercel AI Gateway ─────────────────────────────────────────
+
+/** One entry of the gateway's model list, shaped like the real thing. */
+const gw = (id: string, extra: Record<string, unknown> = {}) => ({
+  id,
+  object: 'model',
+  owned_by: id.split('/')[0],
+  name: id.split('/')[1],
+  type: 'language',
+  released: 1_790_000_000,
+  created: 1_700_000_000,
+  modalities: { input: ['text'], output: ['text'] },
+  pricing: { input: '0.000003', output: '0.000015' },
+  ...extra,
+});
+
+describe('isGatewayModel / familyOf / shortModelName', () => {
+  it('tells gateway models from Claude models by the vendor in the id', () => {
+    expect(isGatewayModel('google/gemini-4-neon')).toBe(true);
+    expect(isGatewayModel('claude-sonnet-5')).toBe(false);
+    expect(familyOf('google/gemini-4-neon')).toBe('other');
+    expect(familyOf('someone/opus-like-1')).toBe('other');
+  });
+
+  it.each([
+    ['claude-sonnet-4-20250514', 'sonnet-4'],
+    ['claude-sonnet-5', 'sonnet-5'],
+    ['google/gemini-4-neon', 'gemini-4-neon'],
+    ['openai/gpt-6.2-sol', 'gpt-6.2-sol'],
+  ])('shortModelName(%s) → %s', (id, short) => {
+    expect(shortModelName(id)).toBe(short);
+  });
+});
+
+describe('parseGatewayModelList', () => {
+  it('reads name, vendor, release date and price per million tokens', () => {
+    const parsed = parseGatewayModelList({
+      object: 'list',
+      data: [gw('google/gemini-4-neon', { name: 'Gemini 4 Neon', released: 1_795_478_400 })],
+    });
+
+    expect(parsed).toEqual([
+      {
+        id: 'google/gemini-4-neon',
+        displayName: 'Gemini 4 Neon',
+        createdAt: new Date(1_795_478_400 * 1000).toISOString(),
+        family: 'other',
+        vendor: 'google',
+        price: { input: 3, output: 15 },
+      },
+    ]);
+  });
+
+  it('converts small per-token prices without floating-point noise', () => {
+    // Multiplied out plainly these come to 0.21559999999999999 and 3.9600000000000004
+    const [m] = parseGatewayModelList({
+      data: [gw('deepseek/deepseek-v4-pro', { pricing: { input: '0.0000002156', output: '0.00000396' } })],
+    });
+    expect(m.price).toEqual({ input: 0.2156, output: 3.96 });
+  });
+
+  it('keeps a model without a usable price, just without one', () => {
+    const parsed = parseGatewayModelList({
+      data: [
+        gw('openai/a', { pricing: {} }),
+        gw('openai/b', { pricing: undefined }),
+        gw('openai/c', { pricing: { input: '', output: '0.00001' } }),
+        gw('openai/d', { pricing: { input: 'n/a', output: '0.00001' } }),
+      ],
+    });
+    expect(parsed.map(m => m.id)).toEqual(['openai/a', 'openai/b', 'openai/c', 'openai/d']);
+    expect(parsed.every(m => m.price === undefined)).toBe(true);
+  });
+
+  it('only keeps the chosen vendors, and never Anthropic (Claude is called directly)', () => {
+    const parsed = parseGatewayModelList({
+      data: [gw('anthropic/claude-fable-5.2'), gw('someco/model-1'), gw('deepseek/deepseek-v4-pro')],
+    });
+    expect(parsed.map(m => m.id)).toEqual(['deepseek/deepseek-v4-pro']);
+  });
+
+  it('only keeps chat models that answer in text', () => {
+    const parsed = parseGatewayModelList({
+      data: [
+        gw('google/gemini-embedding-3', { type: 'embedding' }),
+        gw('google/gemini-nano-banana-3', { modalities: { input: ['text', 'image'], output: ['text', 'image'] } }),
+        gw('google/gemini-omni-1.2-flash', { modalities: { input: ['text'], output: ['text', 'video'] } }),
+        gw('google/gemini-4-hydrogen'),
+        gw('google/no-modalities-listed', { modalities: undefined }),
+      ],
+    });
+    expect(parsed.map(m => m.id)).toEqual(['google/gemini-4-hydrogen', 'google/no-modalities-listed']);
+  });
+
+  it('leaves out speed, batch and snapshot copies, and special-purpose editions', () => {
+    const parsed = parseGatewayModelList({
+      data: [
+        gw('openai/gpt-6.2-sol'),
+        gw('openai/gpt-6.2-sol-fast'),
+        gw('openai/gpt-6.1-sol-batch'),
+        gw('deepseek/deepseek-v4.1-flash'),
+        gw('deepseek/deepseek-v4.1-flash-1017'),
+        gw('deepseek/deepseek-v4.1-flash-1017-ultrafast'),
+        gw('moonshotai/kimi-k3.1-pro-highspeed'),
+        gw('moonshotai/kimi-k2.7-code'),
+        gw('zai/glm-5.3-flashx-legal'),
+        gw('meta/muse-spark-1.3-contributor'),
+        gw('spacexai/grok-4.20-non-reasoning'),
+        gw('spacexai/grok-4.20-reasoning-beta'),
+        gw('alibaba/qwen3.8-2.4t-a95b'), // numbers in a name are not a snapshot
+        gw('mistral/ministral-14b'),
+      ],
+    });
+    expect(parsed.map(m => m.id)).toEqual([
+      'openai/gpt-6.2-sol',
+      'deepseek/deepseek-v4.1-flash',
+      'alibaba/qwen3.8-2.4t-a95b',
+      'mistral/ministral-14b',
+    ]);
+  });
+
+  it('falls back sensibly when fields are missing', () => {
+    const [m] = parseGatewayModelList({
+      data: [{ id: 'mistral/mistral-large-4', type: 'language', created: 1_700_000_000, name: '  ' }],
+    });
+    expect(m).toMatchObject({
+      vendor: 'mistral', // from the id when owned_by is missing
+      displayName: 'mistral-large-4',
+      createdAt: new Date(1_700_000_000 * 1000).toISOString(),
+    });
+  });
+
+  it('drops duplicates and anything malformed, and copes with a bad payload', () => {
+    const parsed = parseGatewayModelList({
+      data: [gw('google/gemini-4-neon'), gw('google/gemini-4-neon'), null, 'x', { id: 42 }, { id: 'no-vendor' }],
+    });
+    expect(parsed.map(m => m.id)).toEqual(['google/gemini-4-neon']);
+    expect(parseGatewayModelList(null)).toEqual([]);
+    expect(parseGatewayModelList({ data: 'nope' })).toEqual([]);
+  });
+
+  it('offers Google first', () => {
+    expect(GATEWAY_VENDORS[0].vendor).toBe('google');
+    expect(GATEWAY_VENDORS.map(v => v.vendor)).not.toContain('anthropic');
+  });
+});
+
+describe('formatPrice', () => {
+  it.each([
+    [{ input: 3, output: 15 }, '$3 / $15 per M tokens'],
+    [{ input: 1.5, output: 7.5 }, '$1.50 / $7.50 per M tokens'],
+    [{ input: 0.06, output: 0.36 }, '$0.06 / $0.36 per M tokens'],
+    [{ input: 16, output: 80 }, '$16 / $80 per M tokens'],
+    [{ input: 0, output: 0 }, 'free'],
+  ])('%j → %s', (price, text) => {
+    expect(formatPrice(price)).toBe(text);
+  });
+});
+
+describe('buildModelGroups — with gateway models', () => {
+  const day = (d: number) => new Date(Date.UTC(2026, 10, d)).toISOString();
+  const gateway = (id: string, displayName: string, released: number, price?: { input: number; output: number }): ModelInfo => ({
+    id,
+    displayName,
+    createdAt: day(released),
+    family: 'other',
+    vendor: id.split('/')[0],
+    ...(price ? { price } : {}),
+  });
+
+  const GEMINI = [
+    gateway('google/gemini-4-carbon', 'Gemini 4 Carbon', 10, { input: 4, output: 20 }),
+    gateway('google/gemini-4-neon', 'Gemini 4 Neon', 18, { input: 3, output: 15 }),
+    gateway('google/gemini-3.8-flash', 'Gemini 3.8 Flash', 2, { input: 0.75, output: 3.75 }),
+    gateway('google/gemini-4-hydrogen', 'Gemini 4 Hydrogen', 12, { input: 1.5, output: 7.5 }),
+  ];
+  const OTHERS = [
+    gateway('deepseek/deepseek-v4-pro', 'DeepSeek V4 Pro', 1),
+    gateway('openai/gpt-6.2-sol', 'GPT-6.2 Sol', 17, { input: 2, output: 10 }),
+  ];
+  const ALL = [...CURRENT, ...GEMINI, ...OTHERS];
+
+  it('lists Claude first, then each vendor in the chosen order', () => {
+    const { groups } = buildModelGroups(ALL, null);
+    expect(groups.map(g => g.label)).toEqual([
+      'Claude',
+      'Claude — previous generations',
+      'Google Gemini',
+      'OpenAI',
+      'DeepSeek',
+    ]);
+  });
+
+  it('shows the newest few of each vendor by release date, with their price', () => {
+    const { groups } = buildModelGroups(ALL, null);
+    expect(group(groups, 'Google Gemini').options).toEqual([
+      { id: 'google/gemini-4-neon', label: 'Gemini 4 Neon — $3 / $15 per M tokens' },
+      { id: 'google/gemini-4-hydrogen', label: 'Gemini 4 Hydrogen — $1.50 / $7.50 per M tokens' },
+      { id: 'google/gemini-4-carbon', label: 'Gemini 4 Carbon — $4 / $20 per M tokens' },
+    ]);
+    expect(MODELS_PER_VENDOR).toBe(3);
+    expect(group(groups, 'DeepSeek').options).toEqual([{ id: 'deepseek/deepseek-v4-pro', label: 'DeepSeek V4 Pro' }]);
+  });
+
+  it('keeps gateway models out of the Claude groups', () => {
+    const { groups } = buildModelGroups(ALL, null);
+    const claudeIds = groups.filter(g => g.label.startsWith('Claude')).flatMap(g => ids(g.options));
+    expect(claudeIds.every(id => id.startsWith('claude-'))).toBe(true);
+  });
+
+  it('selects a saved gateway model that is listed', () => {
+    expect(buildModelGroups(ALL, 'openai/gpt-6.2-sol').selectedValue).toBe('openai/gpt-6.2-sol');
+  });
+
+  it('adds a saved gateway model that is older than what is shown, by name', () => {
+    const { selectedValue, groups } = buildModelGroups(ALL, 'google/gemini-3.8-flash');
+    expect(selectedValue).toBe('google/gemini-3.8-flash');
+    expect(group(groups, 'Your saved setting').options).toEqual([{ id: 'google/gemini-3.8-flash', label: 'Gemini 3.8 Flash' }]);
+  });
+
+  it('only calls a missing gateway model gone when the gateway list was actually fetched', () => {
+    const label = (options: { gatewayAuthoritative?: boolean }) =>
+      group(buildModelGroups(CURRENT, 'google/gemini-2-old', options).groups, 'Your saved setting').options[0].label;
+
+    expect(label({})).toBe('google/gemini-2-old (saved setting)');
+    expect(label({ gatewayAuthoritative: true })).toBe('google/gemini-2-old (no longer available)');
+    // …and the Anthropic list being fetched says nothing about the gateway's models
+    expect(label({ gatewayAuthoritative: false })).toBe('google/gemini-2-old (saved setting)');
   });
 });

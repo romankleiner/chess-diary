@@ -4,7 +4,8 @@ import { buildAnalysisPrompt } from '@/lib/analysis-prompt';
 import type { PromptGrounding } from '@/lib/analysis-prompt';
 import { describePosition, formatSanLine, historyFromPgn, lastMoveText, playedMovesBefore, uciLineToSan } from '@/lib/position-facts';
 import { buildCorrectionPrompt, verifyAndClean } from '@/lib/line-verifier';
-import { DEFAULT_AI_MODEL } from '@/lib/model-catalog';
+import { DEFAULT_AI_MODEL, isGatewayModel } from '@/lib/model-catalog';
+import { callGatewayChat, gatewayCredential, type ChatMessage, type ChatResult } from '@/lib/ai-gateway-server';
 import { Chess } from 'chess.js';
 import fs from 'fs';
 import path from 'path';
@@ -20,15 +21,12 @@ const DEADLINE_MS = 55_000;
 const MIN_CALL_BUDGET_MS = 5_000;   // never start a call with less than this
 const MIN_RETRY_BUDGET_MS = 10_000; // skip the verification retry if less is left
 
-type ChatMessage = { role: 'user' | 'assistant'; content: string };
-
-// `truncated` means the model stopped because it ran out of max_tokens, not because it was done.
-type ClaudeResult = { text: string; truncated: boolean } | { error: string; retryable: boolean };
-
 // Sonnet 5, Fable 5 and Mythos 5 think adaptively by default (Fable/Mythos can't
 // turn it off) and thinking tokens count against max_tokens, so a small
 // verbosity-based limit can be eaten entirely by thinking and leave a truncated
 // or empty answer. Give those models headroom on top of the verbosity limit.
+// So do nearly all current models from other vendors (Gemini, GPT, DeepSeek,
+// Qwen…), so every model reached through AI Gateway gets the headroom too.
 //
 // The model list now updates itself, so a model released tomorrow may think by
 // default without being named here. The Models API reports what a model
@@ -37,8 +35,12 @@ type ClaudeResult = { text: string; truncated: boolean } | { error: string; retr
 // the same headroom (see the POST handler).
 const THINKING_HEADROOM_TOKENS = 6000;
 function usesThinkingByDefault(model: string): boolean {
-  return /^claude-(sonnet-5|fable-5|mythos-5)/.test(model);
+  return isGatewayModel(model) || /^claude-(sonnet-5|fable-5|mythos-5)/.test(model);
 }
+
+const NO_GATEWAY_CREDENTIAL =
+  'Models other than Claude run through Vercel AI Gateway, and this server has no gateway credential ' +
+  '(set AI_GATEWAY_API_KEY, or run `vercel env pull` for local development)';
 
 /**
  * One Messages API call. Returns the response text, or why it failed and
@@ -53,7 +55,7 @@ async function callClaude(
   messages: ChatMessage[],
   entryId: string | number,
   timeoutMs: number
-): Promise<ClaudeResult> {
+): Promise<ChatResult> {
   try {
     const response = await fetch('https://api.anthropic.com/v1/messages', {
       method: 'POST',
@@ -387,18 +389,27 @@ export async function POST(request: NextRequest) {
     // never silently passed over (it used to look identical to a success).
     let failure: { error: string; retryable: boolean } | null = null;
 
+    // Claude goes straight to Anthropic; any other vendor's model through AI Gateway.
+    const gatewayKey = isGatewayModel(modelVal) ? gatewayCredential(request.headers) : null;
+    const ask = async (budget: number, messages: ChatMessage[], timeoutMs: number): Promise<ChatResult> => {
+      if (!isGatewayModel(modelVal)) return callClaude(modelVal, budget, messages, entry.id, timeoutMs);
+      if (!gatewayKey) return { error: NO_GATEWAY_CREDENTIAL, retryable: false };
+      return callGatewayChat({
+        model: modelVal,
+        maxTokens: budget,
+        messages,
+        credential: gatewayKey,
+        timeoutMs,
+        logLabel: `entry ${entry.id}`,
+      });
+    };
+
     try {
       // Models known to think by default get headroom up front (thinking tokens
       // count against max_tokens).
       let tokenBudget = maxTokens + (usesThinkingByDefault(modelVal) ? THINKING_HEADROOM_TOKENS : 0);
 
-      let first = await callClaude(
-        modelVal,
-        tokenBudget,
-        [{ role: 'user', content: prompt }],
-        entry.id,
-        Math.max(MIN_CALL_BUDGET_MS, timeLeft())
-      );
+      let first = await ask(tokenBudget, [{ role: 'user', content: prompt }], Math.max(MIN_CALL_BUDGET_MS, timeLeft()));
 
       // A reply cut off at the limit from a model we did not expect to need
       // headroom (a newer model that thinks by default): ask again, once, with
@@ -406,13 +417,7 @@ export async function POST(request: NextRequest) {
       const headroomBudget = maxTokens + THINKING_HEADROOM_TOKENS;
       if ('text' in first && first.truncated && tokenBudget < headroomBudget && timeLeft() >= MIN_RETRY_BUDGET_MS) {
         console.warn(`[AI-ANALYSIS] Entry ${entry.id}: cut off at ${tokenBudget} tokens — retrying with ${headroomBudget}`);
-        const bigger = await callClaude(
-          modelVal,
-          headroomBudget,
-          [{ role: 'user', content: prompt }],
-          entry.id,
-          timeLeft()
-        );
+        const bigger = await ask(headroomBudget, [{ role: 'user', content: prompt }], timeLeft());
         if ('text' in bigger) {
           first = bigger;
           tokenBudget = headroomBudget;
@@ -436,15 +441,13 @@ export async function POST(request: NextRequest) {
           // Only attempt the correction if there is time left to finish it and
           // still save; otherwise keep the first answer (placeholders and all).
           if (verified.invalid.length > 0 && timeLeft() >= MIN_RETRY_BUDGET_MS) {
-            const retry = await callClaude(
-              modelVal,
+            const retry = await ask(
               tokenBudget,
               [
                 { role: 'user', content: prompt },
                 { role: 'assistant', content: aiResponse },
                 { role: 'user', content: buildCorrectionPrompt(verified.invalid) },
               ],
-              entry.id,
               timeLeft()
             );
 

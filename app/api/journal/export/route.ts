@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { getJournal, getGames, getAnalysis, saveJournalEntry } from '@/lib/db';
 import { refreshSummaryAccuracy } from '@/lib/summary-accuracy';
 import { getCachedBoardImage } from '@/lib/board-image-storage';
+import { shortModelName } from '@/lib/model-catalog';
 
 export const maxDuration = 60; // Vercel Pro allows up to 60s — large exports need the room
 
@@ -576,7 +577,7 @@ export async function GET(request: NextRequest) {
 
                   // Add model info
                   const modelName = entry.aiReview.model
-                    ? entry.aiReview.model.replace('claude-', '').replace(/-/g, ' ')
+                    ? shortModelName(entry.aiReview.model).replace(/-/g, ' ')
                     : 'AI';
                   docSections.push(
                     new Paragraph({

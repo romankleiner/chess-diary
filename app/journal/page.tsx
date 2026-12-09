@@ -8,6 +8,7 @@ import { Figurines, PieceNotationProvider } from '@/components/Figurines';
 import { PIECE_NOTATION_SETTING, pieceNotation, type PieceNotation } from '@/lib/figurine';
 import { formatPawnsFine } from '@/lib/position-eval';
 import { gameFilterGroups } from '@/lib/game-filter-groups';
+import { shortModelName } from '@/lib/model-catalog';
 
 // Helper function to get current time in local timezone as ISO string
 function getLocalTimestamp(): string {
@@ -1868,7 +1869,7 @@ export default function JournalPage() {
 
                                     {/* Model info */}
                                     <div className="text-xs text-cyan-700 dark:text-cyan-300 mb-3">
-                                      {entry.aiReview.model.replace('claude-', '').replace('-20250514', '')} •
+                                      {shortModelName(entry.aiReview.model)} •
                                       {entry.aiReview.engineEval !== undefined &&
                                         ` Eval: ${entry.aiReview.engineEval > 0 ? '+' : ''}${entry.aiReview.engineEval.toFixed(2)}`
                                       }

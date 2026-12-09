@@ -288,6 +288,8 @@ describe('the directory and the blogs under it — search engines', () => {
     // eslint-disable-next-line @typescript-eslint/no-require-imports
     const config = require('../../next.config.js');
     expect(config.experimental.serverActions.bodySizeLimit).toBe('2mb');
-    expect(config.experimental.outputFileTracingIncludes['/api/**/*']).toEqual(['./public/books/opening-book.bin']);
+    // The opening book ships with the engine analysis route only, not the AI analysis route
+    expect(config.outputFileTracingIncludes['/api/games/analyze']).toEqual(['./public/books/opening-book.bin']);
+    expect(config.outputFileTracingExcludes['/api/games/analyze-thinking']).toEqual(['./public/books/**']);
   });
 });

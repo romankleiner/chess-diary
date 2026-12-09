@@ -1,4 +1,4 @@
-import { vi, describe, it, expect, beforeEach } from 'vitest';
+import { vi, describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { NextRequest } from 'next/server';
 import { gameA, thoughtEntry, moveEntry, analysisA } from '../helpers/fixtures';
 
@@ -924,5 +924,176 @@ describe('POST /api/games/analyze-thinking — cut-off replies', () => {
     expect(fetchMock).toHaveBeenCalledTimes(3);
     expect(requestBody(2).max_tokens).toBe(7200);
     expect(mockSaveEntry.mock.calls[0][0].aiReview.content).toBe('Try Nxe5 now.');
+  });
+});
+
+// ─── Other vendors' models, through Vercel AI Gateway ────────────────────────
+
+describe('POST /api/games/analyze-thinking — models through AI Gateway', () => {
+  const RUY_FEN = 'r1bqkbnr/pppp1ppp/2n5/4p3/4P3/5N2/PPPP1PPP/RNBQKB1R w KQkq - 2 3';
+  const GEMINI = 'google/gemini-4-neon';
+
+  const chatReply = (content: string, finish_reason = 'stop') => ({
+    ok: true,
+    status: 200,
+    json: async () => ({ choices: [{ message: { role: 'assistant', content }, finish_reason }] }),
+    text: async () => '',
+  });
+
+  const ENV_KEYS = ['AI_GATEWAY_API_KEY', 'VERCEL_OIDC_TOKEN'] as const;
+  const savedEnv: Record<string, string | undefined> = {};
+
+  const useModel = (model: string) =>
+    mockGetSetting.mockImplementation(async (key: string) => {
+      if (key === 'chesscom_username') return 'testuser';
+      if (key === 'ai_analysis_verbosity') return 'detailed';
+      if (key === 'ai_model') return model;
+      return null;
+    });
+
+  const run = (headers: Record<string, string> = {}) =>
+    POST(
+      new NextRequest('http://localhost/api/games/analyze-thinking', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...headers },
+        body: JSON.stringify({ gameId: gameA.id, entryIndex: 0 }),
+      })
+    );
+
+  const call = (i = 0) => ({
+    url: String(fetchMock.mock.calls[i][0]),
+    headers: fetchMock.mock.calls[i][1].headers,
+    body: JSON.parse(fetchMock.mock.calls[i][1].body),
+  });
+
+  beforeEach(() => {
+    for (const key of ENV_KEYS) {
+      savedEnv[key] = process.env[key];
+      delete process.env[key];
+    }
+    mockGetGame.mockResolvedValue({ ...gameA });
+    mockGetJournal.mockResolvedValue([{ ...thoughtEntry }]);
+    mockGetAnalysis.mockResolvedValue({ ...analysisA });
+    useModel(GEMINI);
+  });
+  afterEach(() => {
+    for (const key of ENV_KEYS) {
+      if (savedEnv[key] === undefined) delete process.env[key];
+      else process.env[key] = savedEnv[key];
+    }
+  });
+
+  it('sends the request to the gateway with the credential, and saves the answer under the model id', async () => {
+    process.env.AI_GATEWAY_API_KEY = 'gw-key';
+    fetchMock.mockResolvedValue(chatReply('Gemini thinks your plan was sound.'));
+
+    const body = await (await run()).json();
+
+    expect(fetchMock).toHaveBeenCalledOnce();
+    const { url, headers, body: sent } = call();
+    expect(url).toBe('https://ai-gateway.vercel.sh/v1/chat/completions');
+    expect(headers.Authorization).toBe('Bearer gw-key');
+    expect(headers['x-api-key']).toBeUndefined(); // the Anthropic key never goes to the gateway
+    expect(sent.model).toBe(GEMINI);
+    expect(sent.messages).toHaveLength(1);
+    expect(sent.messages[0].role).toBe('user');
+    expect(sent.messages[0].content).toContain(thoughtEntry.content);
+    expect(body.entryStatus).toBe('analyzed');
+    expect(mockSaveEntry.mock.calls[0][0].aiReview).toMatchObject({
+      content: 'Gemini thinks your plan was sound.',
+      model: GEMINI,
+    });
+  });
+
+  it('gives gateway models room to think on top of the verbosity limit', async () => {
+    process.env.AI_GATEWAY_API_KEY = 'gw-key';
+    fetchMock.mockResolvedValue(chatReply('Fine.'));
+    await run();
+    expect(call().body.max_tokens).toBe(7200); // 1200 (detailed) + 6000
+  });
+
+  it('uses the token Vercel adds to the request when there is no key', async () => {
+    fetchMock.mockResolvedValue(chatReply('Fine.'));
+    await run({ 'x-vercel-oidc-token': 'oidc-from-vercel' });
+    expect(call().headers.Authorization).toBe('Bearer oidc-from-vercel');
+  });
+
+  it('uses the pulled local token in development', async () => {
+    process.env.VERCEL_OIDC_TOKEN = 'local-oidc';
+    fetchMock.mockResolvedValue(chatReply('Fine.'));
+    await run();
+    expect(call().headers.Authorization).toBe('Bearer local-oidc');
+  });
+
+  it('fails the entry clearly, without calling anything, when there is no gateway credential', async () => {
+    const body = await (await run()).json();
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(body.entryStatus).toBe('failed');
+    expect(body.retryable).toBe(false);
+    expect(body.error).toMatch(/Vercel AI Gateway.*AI_GATEWAY_API_KEY/);
+    expect(mockSaveEntry).toHaveBeenCalledOnce(); // saved unchanged, like any failed entry
+    expect(mockSaveEntry.mock.calls[0][0].aiReview).toBeUndefined();
+  });
+
+  it('reports running out of gateway credit as a failure not worth retrying', async () => {
+    process.env.AI_GATEWAY_API_KEY = 'gw-key';
+    fetchMock.mockResolvedValue({
+      ok: false,
+      status: 402,
+      text: async () => JSON.stringify({ error: { message: 'No positive credit balance' } }),
+    });
+
+    const body = await (await run()).json();
+
+    expect(body).toMatchObject({ entryStatus: 'failed', retryable: false });
+    expect(body.error).toContain('No positive credit balance');
+    expect(body.error).toContain('Vercel dashboard');
+  });
+
+  it('reports a gateway rate limit as worth retrying', async () => {
+    process.env.AI_GATEWAY_API_KEY = 'gw-key';
+    fetchMock.mockResolvedValue({ ok: false, status: 429, text: async () => 'slow down' });
+
+    const body = await (await run()).json();
+    expect(body).toMatchObject({ entryStatus: 'failed', retryable: true });
+  });
+
+  it('sends the move-correction retry through the gateway too', async () => {
+    process.env.AI_GATEWAY_API_KEY = 'gw-key';
+    mockGetJournal.mockResolvedValue([{ ...thoughtEntry, fen: RUY_FEN, myMove: 'Bb5' }]);
+    fetchMock
+      .mockResolvedValueOnce(chatReply('Try [[line: Qh5]] to hit e5.')) // Qh5 is illegal here
+      .mockResolvedValueOnce(chatReply('Try [[line: Nxe5]] to win a pawn.'));
+
+    await run();
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(call(1).url).toBe('https://ai-gateway.vercel.sh/v1/chat/completions');
+    expect(call(1).body.messages.map((m: { role: string }) => m.role)).toEqual(['user', 'assistant', 'user']);
+    expect(call(1).body.max_tokens).toBe(7200);
+    expect(mockSaveEntry.mock.calls[0][0].aiReview.content).toBe('Try Nxe5 to win a pawn.');
+  });
+
+  it('keeps a cut-off gateway answer without asking again (it already had the extra room)', async () => {
+    process.env.AI_GATEWAY_API_KEY = 'gw-key';
+    fetchMock.mockResolvedValue(chatReply('Cut off mid', 'length'));
+
+    const body = await (await run()).json();
+
+    expect(fetchMock).toHaveBeenCalledOnce();
+    expect(body.entryStatus).toBe('analyzed');
+    expect(mockSaveEntry.mock.calls[0][0].aiReview.content).toBe('Cut off mid');
+  });
+
+  it('still sends Claude models straight to Anthropic, even with a gateway credential', async () => {
+    process.env.AI_GATEWAY_API_KEY = 'gw-key';
+    useModel('claude-sonnet-5');
+    fetchMock.mockResolvedValue({ ok: true, json: async () => ({ content: [{ text: 'Fine.' }] }), text: async () => '' });
+
+    await run({ 'x-vercel-oidc-token': 'oidc' });
+
+    expect(call().url).toBe('https://api.anthropic.com/v1/messages');
+    expect(call().headers.Authorization).toBeUndefined();
   });
 });

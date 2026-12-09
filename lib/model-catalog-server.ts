@@ -1,15 +1,18 @@
 /**
- * Fetches and caches the list of Claude models from Anthropic's Models API.
- * Server-only (it reads ANTHROPIC_API_KEY); the pure logic that turns the list
- * into a dropdown lives in lib/model-catalog.ts.
+ * Fetches and caches the two model lists:
+ * - Claude models, from Anthropic's Models API (needs ANTHROPIC_API_KEY);
+ * - other vendors' models, from Vercel AI Gateway's public model list.
+ * Server-only; the pure logic that turns the lists into a dropdown lives in
+ * lib/model-catalog.ts.
  *
- * Freshness: the list is re-fetched at most every CATALOG_TTL_MS, whenever it is
- * asked for after that. If Anthropic can't be reached, the last good copy is
+ * Freshness: each list is re-fetched at most every CATALOG_TTL_MS, whenever it
+ * is asked for after that. If a source can't be reached, the last good copy is
  * served rather than the built-in fallback, which only appears when there has
  * never been a successful fetch.
  */
-import { FALLBACK_MODELS, parseModelList } from './model-catalog';
+import { FALLBACK_MODELS, parseGatewayModelList, parseModelList } from './model-catalog';
 import type { ModelInfo } from './model-catalog';
+import { GATEWAY_MODELS_URL } from './ai-gateway-server';
 
 const MODELS_URL = 'https://api.anthropic.com/v1/models';
 const PAGE_SIZE = 100;
@@ -21,23 +24,22 @@ export const CATALOG_TTL_MS = 6 * 60 * 60 * 1000;
 export interface ModelCatalog {
   models: ModelInfo[];
   /**
-   * api      – fetched from Anthropic (now, or within the last CATALOG_TTL_MS)
-   * stale    – Anthropic couldn't be reached; this is the last list we did get
+   * api      – fetched from the source (now, or within the last CATALOG_TTL_MS)
+   * stale    – the source couldn't be reached; this is the last list we did get
    * fallback – never fetched successfully; this is the built-in list
    */
   source: 'api' | 'stale' | 'fallback';
   fetchedAt: string | null;
 }
 
-interface CacheEntry {
-  models: ModelInfo[];
-  at: number;
+export interface CatalogOptions {
+  /** Skip the cache and fetch now (the "Refresh" button). */
+  forceRefresh?: boolean;
+  fetchFn?: typeof fetch;
+  now?: () => number;
 }
 
-let cache: CacheEntry | null = null;
-let inflight: Promise<ModelCatalog> | null = null;
-
-/** Fetch every page of the Models API. Throws if it can't produce a usable list. */
+/** Fetch every page of Anthropic's Models API. Throws if it can't produce a usable list. */
 export async function fetchModelList(fetchFn: typeof fetch = fetch): Promise<ModelInfo[]> {
   const apiKey = process.env.ANTHROPIC_API_KEY;
   if (!apiKey) throw new Error('ANTHROPIC_API_KEY is not set');
@@ -67,47 +69,84 @@ export async function fetchModelList(fetchFn: typeof fetch = fetch): Promise<Mod
   return models;
 }
 
-export interface CatalogOptions {
-  /** Skip the cache and fetch now (the "Refresh" button). */
-  forceRefresh?: boolean;
-  fetchFn?: typeof fetch;
-  now?: () => number;
+/**
+ * Fetch the gateway's model list (one page, public — no credential needed to
+ * read it). Throws if it can't produce a usable list.
+ */
+export async function fetchGatewayModelList(fetchFn: typeof fetch = fetch): Promise<ModelInfo[]> {
+  const response = await fetchFn(GATEWAY_MODELS_URL, { signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+  if (!response.ok) throw new Error(`AI Gateway model list returned ${response.status}`);
+
+  const models = parseGatewayModelList(await response.json());
+  if (models.length === 0) throw new Error('AI Gateway model list held no usable models');
+  return models;
 }
 
-export async function getModelCatalog(options: CatalogOptions = {}): Promise<ModelCatalog> {
-  const now = options.now ?? Date.now;
+/**
+ * One cached list: served from memory within the TTL, re-fetched after it,
+ * the last good copy if a fetch fails, and the fallback if none ever worked.
+ * Simultaneous requests share one fetch.
+ */
+function cachedCatalog(name: string, fetchList: (fetchFn?: typeof fetch) => Promise<ModelInfo[]>, fallback: ModelInfo[]) {
+  let cache: { models: ModelInfo[]; at: number } | null = null;
+  let inflight: Promise<ModelCatalog> | null = null;
 
-  if (cache && !options.forceRefresh && now() - cache.at < CATALOG_TTL_MS) {
-    return { models: cache.models, source: 'api', fetchedAt: new Date(cache.at).toISOString() };
-  }
+  async function get(options: CatalogOptions = {}): Promise<ModelCatalog> {
+    const now = options.now ?? Date.now;
 
-  // Several requests arriving together share one fetch.
-  if (inflight) return inflight;
-
-  const run = (async (): Promise<ModelCatalog> => {
-    try {
-      const models = await fetchModelList(options.fetchFn);
-      cache = { models, at: now() };
-      return { models, source: 'api', fetchedAt: new Date(cache.at).toISOString() };
-    } catch (error) {
-      console.error('[MODELS] Could not refresh the model list:', error instanceof Error ? error.message : error);
-      if (cache) {
-        return { models: cache.models, source: 'stale', fetchedAt: new Date(cache.at).toISOString() };
-      }
-      return { models: FALLBACK_MODELS, source: 'fallback', fetchedAt: null };
+    if (cache && !options.forceRefresh && now() - cache.at < CATALOG_TTL_MS) {
+      return { models: cache.models, source: 'api', fetchedAt: new Date(cache.at).toISOString() };
     }
-  })();
 
-  inflight = run;
-  try {
-    return await run;
-  } finally {
-    if (inflight === run) inflight = null;
+    if (inflight) return inflight;
+
+    const run = (async (): Promise<ModelCatalog> => {
+      try {
+        const models = await fetchList(options.fetchFn);
+        cache = { models, at: now() };
+        return { models, source: 'api', fetchedAt: new Date(cache.at).toISOString() };
+      } catch (error) {
+        console.error(`[MODELS] Could not refresh the ${name} model list:`, error instanceof Error ? error.message : error);
+        if (cache) {
+          return { models: cache.models, source: 'stale', fetchedAt: new Date(cache.at).toISOString() };
+        }
+        return { models: fallback, source: 'fallback', fetchedAt: null };
+      }
+    })();
+
+    inflight = run;
+    try {
+      return await run;
+    } finally {
+      if (inflight === run) inflight = null;
+    }
   }
+
+  function reset() {
+    cache = null;
+    inflight = null;
+  }
+
+  return { get, reset };
+}
+
+const claudeCatalog = cachedCatalog('Anthropic', fetchModelList, FALLBACK_MODELS);
+// No built-in list for the gateway: hundreds of models that change weekly would
+// be wrong by the time anyone saw it. Until a fetch works, only Claude is offered.
+const gatewayCatalog = cachedCatalog('AI Gateway', fetchGatewayModelList, []);
+
+/** The Claude models, from Anthropic. */
+export function getModelCatalog(options: CatalogOptions = {}): Promise<ModelCatalog> {
+  return claudeCatalog.get(options);
+}
+
+/** Other vendors' models, from Vercel AI Gateway. */
+export function getGatewayCatalog(options: CatalogOptions = {}): Promise<ModelCatalog> {
+  return gatewayCatalog.get(options);
 }
 
 /** Forget everything cached — for tests. */
 export function resetModelCatalogCache(): void {
-  cache = null;
-  inflight = null;
+  claudeCatalog.reset();
+  gatewayCatalog.reset();
 }

@@ -7,7 +7,7 @@ Chess Diary is a **Next.js 15 (App Router)** web application for daily-chess pla
 All data is private per authenticated user, with one exception: a game's blog the author has shared ("Share link", or by saving the game's post-game summary once it is over). A shared game's blog can be opened by anyone with its link (a random one, so it leads to no other game), and is listed in the author's directory at `/blog`, which is unlisted: it opens only with the author's secret key (or for the author, signed in). Search engines are asked not to index any of it, and views are logged for the author (see "The public directory of games" and "Who read the blog" below).
 
 ### Who may sign up
-Accounts are by the admin's approval, so strangers can't spend the app's quotas (Vercel, Redis, chess-api.com) or its Anthropic key (the AI commentary runs on the server's `ANTHROPIC_API_KEY`). This is **Clerk's Waitlist access mode**, set in the Clerk dashboard (Configure → Restrictions / Access mode → Waitlist, on the production instance; email must be enabled for the invitations). Anyone without an account asks for access at `/waitlist` (Clerk's `<Waitlist />`; `<ClerkProvider waitlistUrl="/waitlist">` makes the sign-in box offer it instead of "Sign up"); the admin approves them on the Clerk dashboard's Waitlist page (⋯ → Invite), and Clerk emails an invitation to sign up. Until then they have no account and so no session: nothing behind `auth.protect()` in `middleware.ts` can be reached, and no app code is involved in keeping them out. Existing accounts still sign in; to remove one, ban or delete it in the Clerk dashboard. `/waitlist` and its sub-paths are public (`lib/public-routes.ts`), `/waitlisted` is not.
+Accounts are by the admin's approval, so strangers can't spend the app's quotas (Vercel, Redis, chess-api.com) or its AI credit (the AI commentary runs on the server's `ANTHROPIC_API_KEY`, or on the Vercel account's AI Gateway credit for other vendors' models). This is **Clerk's Waitlist access mode**, set in the Clerk dashboard (Configure → Restrictions / Access mode → Waitlist, on the production instance; email must be enabled for the invitations). Anyone without an account asks for access at `/waitlist` (Clerk's `<Waitlist />`; `<ClerkProvider waitlistUrl="/waitlist">` makes the sign-in box offer it instead of "Sign up"); the admin approves them on the Clerk dashboard's Waitlist page (⋯ → Invite), and Clerk emails an invitation to sign up. Until then they have no account and so no session: nothing behind `auth.protect()` in `middleware.ts` can be reached, and no app code is involved in keeping them out. Existing accounts still sign in; to remove one, ban or delete it in the Clerk dashboard. `/waitlist` and its sub-paths are public (`lib/public-routes.ts`), `/waitlisted` is not.
 
 ### Accounts carried over between Clerk instances
 Data is keyed by a Clerk user ID, and the ID is also stored as a value: the admin (`chess-diary:admin`), each shared blog's owner (`chess-diary:public:blog`) and each directory key's owner (`chess-diary:public:directory-keys`). When the app moved from Clerk's Development instance to Production, the author's account got a new ID; rather than migrate the data, `lib/user-id.ts` maps the Production ID to the Development ID the data was created under (`dataUserId`; one entry, `user_3KgY…T1T` → `user_395G…rNI`). `currentUserId()` — the signed-in user's data ID — is what the app uses wherever the user is identified: the data layer (`getUserId` in `lib/db.ts`), the admin check (`lib/admin.ts`), the blog's owner-or-visitor checks (`/blog`, the blog-post route), the visit log and the directory key. Only a bare "is anyone signed in" check (the board-image route) uses `auth()` directly. Local development still signs in through the Development instance, as the old ID, so both reach the same data (they share the Redis database). Nothing was ever written under the Production ID. Anyone else keeps their own Clerk ID. To carry another account over, add its pair to `DATA_ID_OF`.
@@ -26,7 +26,7 @@ Data is keyed by a Clerk user ID, and the ID is also stored as a value: the admi
 | File storage | Vercel Blob | — |
 | Chess engine (local) | @se-oss/stockfish | 1.x |
 | Chess engine (Vercel) | chess-api.com (HTTP), falling back to stockfish.online (HTTP) | — |
-| AI analysis | Anthropic Claude API | — |
+| AI analysis | Anthropic Claude API; other vendors' models (Google Gemini, OpenAI, DeepSeek, Qwen, …) through Vercel AI Gateway | — |
 | Chess logic | chess.js | 1.x |
 | Board diagrams | chessvision.ai (HTTP) | — |
 | Word export | docx | 9.x |
@@ -86,7 +86,7 @@ Pages are React Client Components (`'use client'`) that call API routes via `fet
 | GET | `/api/games/[id]/analysis` | Get saved engine analysis for a game |
 | POST | `/api/games/[id]/analysis/progress` | Read/write in-progress analysis state |
 | POST | `/api/games/analyze` | Run Stockfish or engine-API (chess-api.com / stockfish.online) analysis on a game |
-| POST | `/api/games/analyze-thinking` | Run Claude AI analysis on the player's recorded thinking |
+| POST | `/api/games/analyze-thinking` | Run AI analysis (Claude, or another vendor's model via AI Gateway) on the player's recorded thinking |
 | POST | `/api/games/[id]/blog-post` | Build the blog from analysis + journal: per-move `sections` (each with its engine check, including the engine's `topLine` in numbered SAN and the analysis `depth`), the written `summary`, the `pgn`, `analysisSummary` (both players' accuracy and move-quality counts, for the end-of-game review), `moveQualities` (the engine's verdict on each ply, in the game's order, `null` where the analysis has none — it colours the move lists), and `gameMeta` with the game's `startDate` and `endDate` called out separately and each player's `whiteRating` / `blackRating` (from the PGN; `null` when it has none). `[id]` is the shared game's private link token, readable without sign-in, or a game id, readable by its author (and by anyone for a game shared before private links) |
 | POST / DELETE | `/api/games/[id]/share` | Share the game's blog (adds it to the public index, and so to the `/blog` directory; returns `{ shared, token }`, the private link's token, which "Share link" copies as `/blog/<token>`) / un-share it, retiring the link. Signed-in owner only; either way the directory is read afresh on its next visit. Saving a finished game's post-game summary shares it too (see `/api/journal/post-game-summary`). Un-sharing is done from the author's own directory ("Stop sharing" on each game), which can also share it again |
 | POST | `/api/blog-directory/key` | Replace the signed-in author's secret directory key; the old link stops working at once |
@@ -116,7 +116,7 @@ Pages are React Client Components (`'use client'`) that call API routes via `fet
 |---|---|---|
 | GET | `/api/board-image` | A board diagram for `?fen=&pov=white|black`, by redirect. **Public** (copied blog HTML embeds these addresses), so the position must be a real one; only the signed-in author's requests make and store new images, anyone else gets a stored image or is sent to the image service itself; anonymous requests are rate limited (120 / minute / IP). See "Board Diagram Cache" |
 | GET/POST | `/api/settings` | Read / save user settings |
-| GET | `/api/models` | Claude models available for AI analysis, fetched from Anthropic and cached (`?refresh=1` bypasses the cache) |
+| GET | `/api/models` | Models available for AI analysis: Claude from Anthropic, plus (as `gateway`) other vendors' from Vercel AI Gateway when the server has a gateway credential. Both cached (`?refresh=1` bypasses the caches) |
 | GET | `/api/eval` | Engine evaluation of one position (`?fen=&depth=`), used by the public blog to rate a reader's guess. **Public** (listed in `lib/public-routes.ts`), so it validates the FEN, clamps depth to 6–18, caches, and rate-limits (30 / minute / IP → `429` + `Retry-After`) |
 | GET | `/api/admin/check` | Check if current user has admin access |
 | GET | `/api/cron/daily` | Daily maintenance: backup + prune + image cleanup (Vercel Cron) |
@@ -207,11 +207,25 @@ LLMs decode a bare FEN badly, so the AI analyzer invents pieces, threats and mov
 This checks *legality* (impossible moves, misplaced pieces), not *soundness* — a legal line can still be a bad idea. Entries without a valid FEN skip both layers.
 
 ### `lib/model-catalog.ts` and `lib/model-catalog-server.ts` — The AI model list
-The Settings dropdown is built from Anthropic's Models API (`GET /v1/models`) instead of a hand-edited list, so a newly released model appears without a code change.
+The Settings dropdown is built from two fetched lists instead of a hand-edited one, so a newly released model appears without a code change:
+- **Claude**, from Anthropic's Models API (`GET /v1/models`). Called directly with `ANTHROPIC_API_KEY`. IDs like `claude-sonnet-5`.
+- **Other vendors**, from Vercel AI Gateway's public list (`GET https://ai-gateway.vercel.sh/v1/models`). Called through the gateway (see `lib/ai-gateway-server.ts` below). IDs name the vendor, like `google/gemini-4-neon`; the `/` is how the code tells the two apart (`isGatewayModel`).
 
-- **Server** (`model-catalog-server.ts`, behind `/api/models`): fetches every page of the list and caches it in memory for 6 hours (re-fetched on the first request after that; the Settings page's Refresh button forces it). If Anthropic can't be reached it serves the last good list marked `stale`, and only falls back to the built-in `FALLBACK_MODELS` if there has never been a successful fetch. Simultaneous requests share one fetch.
-- **Shared logic** (`model-catalog.ts`): orders models newest-first by version (then release date), shows the newest of each family plus two older ones, and keeps a saved choice selectable even if it has since disappeared from the list (a saved `claude-haiku-4-5` still matches the listed `claude-haiku-4-5-20251001`).
-- **The list refreshes; the selection never does.** A newer model can change cost and behaviour (e.g. a different tokenizer), so Settings only *suggests* one in the same family, and `DEFAULT_AI_MODEL` is a fixed constant rather than "latest Sonnet".
+- **Server** (`model-catalog-server.ts`, behind `/api/models`): each list is cached in memory for 6 hours (re-fetched on the first request after that; the Settings page's Refresh button forces both). If a source can't be reached it serves its last good list marked `stale`. Claude falls back to the built-in `FALLBACK_MODELS` if there has never been a successful fetch; the gateway has no built-in list (it would be stale within weeks), so until a fetch works only Claude is offered. The gateway list is only fetched and offered when the server has a gateway credential. Simultaneous requests share one fetch.
+- **Shared logic** (`model-catalog.ts`):
+  - Claude: orders models newest-first by version (then release date), shows the newest of each family plus two older ones.
+  - Gateway: keeps only chat models with text output from the vendors in `GATEWAY_VENDORS` (Google first; Anthropic left out because Claude is called directly), drops speed/batch/snapshot copies (`-fast`, `-batch`, `-1017`, …) and special editions (`-code`, `-legal`), then shows the newest 3 per vendor by release date, each labelled with its list price per million tokens in / out. Add a line to `GATEWAY_VENDORS` to offer another vendor.
+  - Keeps a saved choice selectable even if it has since disappeared from the list (a saved `claude-haiku-4-5` still matches the listed `claude-haiku-4-5-20251001`), and only calls it "no longer available" if the list it belongs to was actually fetched.
+  - `shortModelName` gives the name shown on a review in the journal and the Word export (`sonnet-4`, `gemini-4-neon`).
+- **The list refreshes; the selection never does.** A newer model can change cost and behaviour (e.g. a different tokenizer), so Settings only *suggests* one in the same family (Claude only), and `DEFAULT_AI_MODEL` is a fixed constant rather than "latest Sonnet".
+
+### `lib/ai-gateway-server.ts` — Other vendors' models through Vercel AI Gateway
+One OpenAI-compatible endpoint (`POST https://ai-gateway.vercel.sh/v1/chat/completions`) for many vendors' models, billed to the Vercel account at the vendors' list prices (Vercel adds no markup). `callGatewayChat` returns the same `{ text, truncated } | { error, retryable }` shape as the Claude call, so the analysis route treats both alike; `finish_reason: "length"` counts as truncated. Errors the user must fix aren't retried and say what to do: 402 means no gateway credit left, 401/403 a rejected credential.
+
+The credential (`gatewayCredential`), first found wins:
+1. `AI_GATEWAY_API_KEY`: a key made in the Vercel dashboard (AI Gateway → API Keys). Works anywhere.
+2. The `x-vercel-oidc-token` request header: Vercel adds it to every request a deployed function receives, so **production needs no key**. It rotates, so it is read per request, never stored.
+3. `VERCEL_OIDC_TOKEN`: written to `.env.local` by `vercel env pull` for local development. Expires after 12 hours; pull again.
 - **Thinking-token headroom.** The Models API doesn't say which models think unprompted, so the analyzer route gives known ones extra `max_tokens` up front and, for any other model, retries once with that headroom if a reply is cut off at the limit — so a model released tomorrow works without being named in the code.
 
 ### `lib/guess-eval.ts`, `lib/position-eval.ts`, `lib/position-eval-server.ts`, `lib/rate-limit.ts` — Rating a reader's guess
@@ -392,7 +406,7 @@ Engine analysis uses different backends depending on environment:
 The analysis page warns when an analysis has fewer moves than the game ("Only 0 of 55 moves were evaluated…") and points to re-analysing it; that covers analyses saved before this.
 
 ### AI Thinking Analysis
-Requires engine analysis to be completed first. Sends the player's recorded thought process, engine evaluation, best move and principal variation to Claude. The model and verbosity are user-configurable via Settings. Supports re-analysis and batching across multiple journal entries for a single game.
+Requires engine analysis to be completed first. Sends the player's recorded thought process, engine evaluation, best move and principal variation to the chosen model: Claude directly, or another vendor's model through Vercel AI Gateway. The model and verbosity are user-configurable via Settings. Gateway models all get the thinking headroom (6,000 tokens on top of the verbosity limit), since nearly all of them reason before answering. Supports re-analysis and batching across multiple journal entries for a single game.
 
 ### Word Document Export (`/api/journal/export`)
 1. Load all journal entries and games for the requested date range
@@ -432,7 +446,7 @@ POST /api/games/analyze-thinking
   ├── Load journal entries for the game
   ├── Ground the prompt: position facts, SAN engine line, PGN history (lib/position-facts.ts)
   ├── Build prompt (lib/analysis-prompt.ts)
-  ├── Call Anthropic Claude API
+  ├── Call the model: Anthropic for Claude, Vercel AI Gateway for any other vendor (lib/ai-gateway-server.ts)
   ├── Verify [[line: ...]] markers with chess.js; one correction retry if any are illegal (lib/line-verifier.ts)
   └── Save aiReview to journal entry → Redis HSET
 ```
@@ -464,6 +478,7 @@ POST /api/games/fetch
 |---|---|---|
 | `REDIS_URL` | Yes | Redis connection string |
 | `ANTHROPIC_API_KEY` | Yes | Claude API key for AI analysis |
+| `AI_GATEWAY_API_KEY` | No | Vercel AI Gateway key for other vendors' models. Not needed on Vercel, where each request carries an OIDC token; locally `VERCEL_OIDC_TOKEN` from `vercel env pull` works too |
 | `CRON_SECRET` | Yes | Bearer token to authenticate Vercel Cron calls |
 | `BLOB_IMAGES_READ_WRITE_TOKEN` | Yes | Vercel Blob token for board images and backups |
 | `LOG_AI_PROMPTS` | No | Set to `1` to log Claude prompts to `ai-prompt-debug.log` |

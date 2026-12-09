@@ -76,6 +76,10 @@ REDIS_URL=rediss://...
 # Anthropic Claude API
 ANTHROPIC_API_KEY=sk-ant-...
 
+# Optional: other vendors' models (Gemini, GPT, DeepSeek, …) through Vercel AI Gateway.
+# Not needed if you use `vercel env pull`, whose VERCEL_OIDC_TOKEN works too (for 12 hours).
+# AI_GATEWAY_API_KEY=...
+
 # Clerk Authentication
 CLERK_SECRET_KEY=sk_test_...
 NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY=pk_test_...
@@ -101,6 +105,7 @@ CRON_SECRET=any-local-secret
 |---|---|
 | `REDIS_URL` | [Upstash](https://upstash.com) console → Database → Connect → ioredis |
 | `ANTHROPIC_API_KEY` | [Anthropic Console](https://console.anthropic.com) → API Keys |
+| `AI_GATEWAY_API_KEY` | [Vercel Dashboard](https://vercel.com) → AI Gateway → API Keys (optional) |
 | `CLERK_*` | [Clerk Dashboard](https://dashboard.clerk.com) → API Keys |
 | `BLOB_*_TOKEN` | [Vercel Dashboard](https://vercel.com) → Storage → Blob stores |
 

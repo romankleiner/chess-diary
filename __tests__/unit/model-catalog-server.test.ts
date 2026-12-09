@@ -1,7 +1,9 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import {
   CATALOG_TTL_MS,
+  fetchGatewayModelList,
   fetchModelList,
+  getGatewayCatalog,
   getModelCatalog,
   resetModelCatalogCache,
 } from '@/lib/model-catalog-server';
@@ -230,6 +232,94 @@ describe('getModelCatalog — simultaneous requests', () => {
     const { fetchFn, calls } = scriptedFetch([page([OPUS]), page([OPUS, SONNET])]);
     await getModelCatalog({ fetchFn, now: () => 0 });
     await getModelCatalog({ fetchFn, now: () => 1, forceRefresh: true });
+
+    expect(calls()).toBe(2);
+  });
+});
+
+// ─── the gateway's list ───────────────────────────────────────────────────────
+
+const gwModel = (id: string) => ({
+  id,
+  owned_by: id.split('/')[0],
+  name: id,
+  type: 'language',
+  released: 1_790_000_000,
+  modalities: { output: ['text'] },
+  pricing: { input: '0.000001', output: '0.000002' },
+});
+const NEON = gwModel('google/gemini-4-neon');
+const SOL = gwModel('openai/gpt-6.2-sol');
+
+describe('fetchGatewayModelList', () => {
+  it('reads the public list, without sending any credential', async () => {
+    process.env.AI_GATEWAY_API_KEY = 'should-not-be-sent';
+    try {
+      const { fetchFn, requests } = scriptedFetch([page([NEON, SOL])]);
+      const models = await fetchGatewayModelList(fetchFn);
+
+      expect(models.map(m => m.id)).toEqual(['google/gemini-4-neon', 'openai/gpt-6.2-sol']);
+      expect(models[0]).toMatchObject({ vendor: 'google', price: { input: 1, output: 2 } });
+      expect(requests[0].url.toString()).toBe('https://ai-gateway.vercel.sh/v1/models');
+      expect(requests[0].init.headers).toBeUndefined();
+      expect(requests[0].init.signal).toBeInstanceOf(AbortSignal);
+    } finally {
+      delete process.env.AI_GATEWAY_API_KEY;
+    }
+  });
+
+  it('fails on an error status, naming it', async () => {
+    const { fetchFn } = scriptedFetch([{ ok: false, status: 503 }]);
+    await expect(fetchGatewayModelList(fetchFn)).rejects.toThrow('AI Gateway model list returned 503');
+  });
+
+  it('fails when nothing on the list is usable', async () => {
+    const { fetchFn } = scriptedFetch([page([gwModel('anthropic/claude-fable-5.2'), gwModel('someco/x')])]);
+    await expect(fetchGatewayModelList(fetchFn)).rejects.toThrow('no usable models');
+  });
+});
+
+describe('getGatewayCatalog', () => {
+  it('fetches, caches for the TTL, and refreshes after it', async () => {
+    const { fetchFn, calls } = scriptedFetch([page([NEON]), page([NEON, SOL])]);
+    const first = await getGatewayCatalog({ fetchFn, now: () => 0 });
+    await getGatewayCatalog({ fetchFn, now: () => CATALOG_TTL_MS - 1 });
+    const later = await getGatewayCatalog({ fetchFn, now: () => CATALOG_TTL_MS });
+
+    expect(first).toMatchObject({ source: 'api', fetchedAt: new Date(0).toISOString() });
+    expect(calls()).toBe(2);
+    expect(later.models.map(m => m.id)).toEqual(['google/gemini-4-neon', 'openai/gpt-6.2-sol']);
+  });
+
+  it('serves its last good list when the gateway cannot be reached', async () => {
+    const { fetchFn } = scriptedFetch([page([NEON]), new TypeError('fetch failed')]);
+    await getGatewayCatalog({ fetchFn, now: () => 0 });
+    const stale = await getGatewayCatalog({ fetchFn, now: () => 1, forceRefresh: true });
+
+    expect(stale.source).toBe('stale');
+    expect(stale.models.map(m => m.id)).toEqual(['google/gemini-4-neon']);
+  });
+
+  it('has no built-in list: until a fetch works it offers nothing', async () => {
+    const { fetchFn } = scriptedFetch([{ ok: false, status: 500 }]);
+    expect(await getGatewayCatalog({ fetchFn })).toEqual({ models: [], source: 'fallback', fetchedAt: null });
+  });
+
+  it('is cached separately from the Claude list', async () => {
+    const { fetchFn, requests } = scriptedFetch([page([OPUS]), page([NEON])]);
+    const claude = await getModelCatalog({ fetchFn, now: () => 0 });
+    const gateway = await getGatewayCatalog({ fetchFn, now: () => 0 });
+
+    expect(claude.models.map(m => m.id)).toEqual(['claude-opus-4-8']);
+    expect(gateway.models.map(m => m.id)).toEqual(['google/gemini-4-neon']);
+    expect(requests.map(r => r.url.hostname)).toEqual(['api.anthropic.com', 'ai-gateway.vercel.sh']);
+  });
+
+  it('is forgotten by resetModelCatalogCache, like the Claude list', async () => {
+    const { fetchFn, calls } = scriptedFetch([page([NEON]), page([NEON])]);
+    await getGatewayCatalog({ fetchFn, now: () => 0 });
+    resetModelCatalogCache();
+    await getGatewayCatalog({ fetchFn, now: () => 1 });
 
     expect(calls()).toBe(2);
   });

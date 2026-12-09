@@ -11,11 +11,17 @@ import {
 import { pieceNotation, type PieceNotation } from '@/lib/figurine';
 
 // Mirrors the response of GET /api/models.
-interface ModelCatalog {
+interface ModelList {
   models: ModelInfo[];
   source: 'api' | 'stale' | 'fallback';
   fetchedAt: string | null;
 }
+interface ModelCatalog extends ModelList {
+  /** Other vendors' models via Vercel AI Gateway; null when the server can't call the gateway. */
+  gateway?: ModelList | null;
+}
+
+const when = (iso: string | null) => (iso ? new Date(iso).toLocaleString() : 'an earlier visit');
 
 interface Settings {
   chesscom_username?: string;
@@ -59,18 +65,32 @@ export default function SettingsPage() {
 
   const selectedModel = settings.ai_model || DEFAULT_AI_MODEL;
   const modelGroups = useMemo(
-    () => buildModelGroups(catalog.models, selectedModel, { authoritative: catalog.source !== 'fallback' }),
+    () =>
+      buildModelGroups([...catalog.models, ...(catalog.gateway?.models ?? [])], selectedModel, {
+        authoritative: catalog.source !== 'fallback',
+        gatewayAuthoritative: !!catalog.gateway && catalog.gateway.source !== 'fallback',
+      }),
     [catalog, selectedModel]
   );
   const newerModel = useMemo(() => newerModelHint(selectedModel, catalog.models), [catalog, selectedModel]);
 
   const catalogStatus = catalogLoading
-    ? 'Checking Anthropic for the latest models…'
+    ? 'Checking for the latest models…'
     : catalog.source === 'api'
-      ? `Fetched from Anthropic${catalog.fetchedAt ? ` on ${new Date(catalog.fetchedAt).toLocaleString()}` : ''} and refreshed automatically.`
+      ? `Claude models fetched from Anthropic${catalog.fetchedAt ? ` on ${when(catalog.fetchedAt)}` : ''} and refreshed automatically.`
       : catalog.source === 'stale'
-        ? `Couldn't reach Anthropic just now — showing the list fetched on ${catalog.fetchedAt ? new Date(catalog.fetchedAt).toLocaleString() : 'an earlier visit'}.`
-        : "Couldn't reach Anthropic — showing a built-in list that may be out of date.";
+        ? `Couldn't reach Anthropic just now — showing the Claude models fetched on ${when(catalog.fetchedAt)}.`
+        : "Couldn't reach Anthropic — showing a built-in list of Claude models that may be out of date.";
+
+  const gatewayStatus = catalogLoading
+    ? null
+    : !catalog.gateway
+      ? 'Other vendors’ models need Vercel AI Gateway, which this server has no credential for.'
+      : catalog.gateway.source === 'api'
+        ? 'Other vendors’ models come from Vercel AI Gateway and are refreshed automatically.'
+        : catalog.gateway.source === 'stale'
+          ? `Couldn't reach Vercel AI Gateway just now — showing its models from ${when(catalog.gateway.fetchedAt)}.`
+          : "Couldn't reach Vercel AI Gateway — only Claude models are listed.";
 
   const loadSettings = async () => {
     try {
@@ -269,6 +289,8 @@ export default function SettingsPage() {
           </select>
           <p className="text-xs text-gray-500 mt-1">
             Choose the AI model for analyzing your chess thinking. The recommended model offers the best balance of speed, cost, and quality.
+            Claude models are billed to your Anthropic account. The others run through Vercel AI Gateway and are billed to your
+            Vercel account at the vendor&apos;s list price, shown per million tokens in / out.
           </p>
 
           {/* A newer model in the same family: suggested, never switched automatically */}
@@ -291,6 +313,7 @@ export default function SettingsPage() {
           <div className="mt-2 p-2 bg-blue-50 dark:bg-blue-900/20 rounded text-xs flex items-center justify-between gap-3">
             <span>
               <strong>📚 Model list:</strong> {catalogStatus}{' '}
+              {gatewayStatus && <>{gatewayStatus}{' '}</>}
               <a
                 href="https://platform.claude.com/docs/en/about-claude/models/overview"
                 target="_blank"
@@ -299,7 +322,16 @@ export default function SettingsPage() {
               >
                 Anthropic&apos;s Models Page
               </a>{' '}
-              has pricing and details.
+              and{' '}
+              <a
+                href="https://vercel.com/ai-gateway/models"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-blue-600 hover:underline"
+              >
+                Vercel&apos;s model list
+              </a>{' '}
+              have pricing and details.
             </span>
             <button
               type="button"
