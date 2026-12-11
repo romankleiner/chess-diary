@@ -21,7 +21,7 @@ const q = (fen: string, extra = '') => `?fen=${encodeURIComponent(fen)}${extra}`
 const engineReply = (pawns: number, over: Record<string, unknown> = {}) => ({
   ok: true,
   status: 200,
-  json: async () => ({ type: 'bestmove', eval: pawns, mate: null, depth: 12, ...over }),
+  json: async () => ({ success: true, evaluation: pawns, mate: null, bestmove: 'bestmove e7e5', continuation: 'e7e5', ...over }),
 });
 
 beforeEach(() => {
@@ -53,6 +53,9 @@ describe('GET /api/eval — validation', () => {
 });
 
 describe('GET /api/eval — evaluating', () => {
+  /** How deep stockfish.online was asked to search, on a given call */
+  const askedDepth = (call: number) => Number(new URL(String(fetchMock.mock.calls[call][0])).searchParams.get('depth'));
+
   it('returns the engine’s evaluation', async () => {
     fetchMock.mockResolvedValueOnce(engineReply(0.3));
     const res = await GET(makeReq(q(START_FEN)));
@@ -62,7 +65,7 @@ describe('GET /api/eval — evaluating', () => {
   });
 
   it('returns a forced mate with its length', async () => {
-    fetchMock.mockResolvedValueOnce(engineReply(-100, { mate: '-2' }));
+    fetchMock.mockResolvedValueOnce(engineReply(0, { evaluation: null, mate: '-2' }));
     const body = await (await GET(makeReq(q(START_FEN)))).json();
 
     expect(body).toMatchObject({ pawns: -100, mate: -2 });
@@ -74,13 +77,13 @@ describe('GET /api/eval — evaluating', () => {
     resetPositionEvalCache();
     await GET(makeReq(q(START_FEN, '&depth=15')));
 
-    expect(JSON.parse(fetchMock.mock.calls[0][1].body).depth).toBe(12);
-    expect(JSON.parse(fetchMock.mock.calls[1][1].body).depth).toBe(15);
+    expect(askedDepth(0)).toBe(12);
+    expect(askedDepth(1)).toBe(15);
   });
 
   it.each([
     ['1', 6],
-    ['999', 18],
+    ['999', 15],
     ['-4', 6],
     ['abc', 12],
     ['', 12],
@@ -88,7 +91,7 @@ describe('GET /api/eval — evaluating', () => {
     fetchMock.mockResolvedValue(engineReply(0.3));
     await GET(makeReq(q(START_FEN, `&depth=${requested}`)));
 
-    expect(JSON.parse(fetchMock.mock.calls[0][1].body).depth).toBe(expected);
+    expect(askedDepth(0)).toBe(expected);
   });
 
   it('answers a finished game itself, without bothering the engine API', async () => {
@@ -116,33 +119,18 @@ describe('GET /api/eval — evaluating', () => {
 });
 
 describe('GET /api/eval — when the engine API fails', () => {
-  beforeEach(() => vi.spyOn(console, 'warn').mockImplementation(() => {}));
-
-  it('answers with stockfish.online instead when chess-api.com fails', async () => {
-    fetchMock
-      .mockRejectedValueOnce(new TypeError('fetch failed'))
-      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ success: true, evaluation: 0.46, mate: null, bestmove: 'bestmove e7e5' }) });
-    const res = await GET(makeReq(q(START_FEN, '&depth=18')));
-
-    expect(res.status).toBe(200);
-    expect(await res.json()).toEqual({ pawns: 0.46, mate: null, depth: 15 });
-    expect(String(fetchMock.mock.calls[1][0])).toMatch(/^https:\/\/stockfish\.online\/.*depth=15/);
-  });
-
-  it('answers 502 and says not to cache it when neither engine answers', async () => {
+  it('answers 502 and says not to cache it when it doesn’t answer', async () => {
     fetchMock.mockRejectedValue(new TypeError('fetch failed'));
     const res = await GET(makeReq(q(START_FEN)));
 
     expect(res.status).toBe(502);
     expect((await res.json()).error).toMatch(/could not evaluate/i);
     expect(res.headers.get('Cache-Control')).toBe('no-store');
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenCalledOnce();
   });
 
-  it('answers 502 for the engine APIs’ HTTP-200 error replies too', async () => {
-    fetchMock
-      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ type: 'error', error: 'INVALID_INPUT' }) })
-      .mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ success: false, error: 'busy' }) });
+  it('answers 502 for its HTTP-200 error replies too', async () => {
+    fetchMock.mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ success: false, error: 'busy' }) });
     expect((await GET(makeReq(q(START_FEN)))).status).toBe(502);
   });
 });

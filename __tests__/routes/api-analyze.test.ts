@@ -10,7 +10,7 @@
  * the mock these tests would silently depend on whatever book file is on disk.
  */
 
-import { vi, describe, it, expect, beforeAll, beforeEach, afterAll } from 'vitest';
+import { vi, describe, it, expect, beforeAll, beforeEach, afterAll, afterEach } from 'vitest';
 import { NextRequest } from 'next/server';
 import { gameA } from '../helpers/fixtures';
 import { calculateAccuracy, gradedCpLoss } from '@/lib/analysis-utils';
@@ -76,9 +76,9 @@ describe('GET /api/games/analyze — progress', () => {
   });
 });
 
-// ─── POST — Vercel path (chess-api.com) ───────────────────────────────────────
+// ─── POST — Vercel path (our own Stockfish, in batches) ───────────────────────
 
-describe('POST /api/games/analyze — Vercel path (chess-api.com)', () => {
+describe('POST /api/games/analyze — Vercel path (batched)', () => {
   // Module-level vi.fn() instances — shared with vi.doMock factory via closure.
   const getGame      = vi.fn();
   const getSetting   = vi.fn();
@@ -89,12 +89,15 @@ describe('POST /api/games/analyze — Vercel path (chess-api.com)', () => {
   const setGameProgress   = vi.fn();
   const isBookMove        = vi.fn();
 
-  // Persistent fetch mock — module-level so we can reset per test.
+  // Our own engine: what it answers for a position, and its process
+  const search = vi.fn();
+  const startOwnStockfish = vi.fn();
+  const closeEngine = vi.fn();
+  // stockfish.online, over fetch
   const fetchMock = vi.fn();
 
   let POST: any;
-  // Forgets, between tests, that chess-api.com failed (the route's copy of the module)
-  let resetEngines: () => void;
+  let maxDuration: number;
 
   beforeAll(async () => {
     process.env.VERCEL = '1';
@@ -107,6 +110,7 @@ describe('POST /api/games/analyze — Vercel path (chess-api.com)', () => {
       clearGameProgress, setGameProgress, getGameProgress: vi.fn(),
     }));
     vi.doMock('@se-oss/stockfish', () => ({ Stockfish: vi.fn() }));
+    vi.doMock('@/lib/own-stockfish', () => ({ startOwnStockfish }));
     vi.doMock('@/lib/opening-book', () => ({ isBookMove }));
 
     // Stub global fetch AFTER resetModules so the re-imported route sees it
@@ -114,7 +118,7 @@ describe('POST /api/games/analyze — Vercel path (chess-api.com)', () => {
 
     const mod = await import('@/app/api/games/analyze/route');
     POST = mod.POST;
-    resetEngines = (await import('@/lib/position-eval-server')).resetPositionEvalCache;
+    maxDuration = mod.maxDuration;
   });
 
   afterAll(() => {
@@ -124,13 +128,15 @@ describe('POST /api/games/analyze — Vercel path (chess-api.com)', () => {
     vi.unstubAllGlobals();
     vi.doUnmock('@/lib/db');
     vi.doUnmock('@se-oss/stockfish');
+    vi.doUnmock('@/lib/own-stockfish');
     vi.doUnmock('@/lib/opening-book');
   });
 
   beforeEach(() => {
     vi.clearAllMocks();
     fetchMock.mockReset();
-    resetEngines();
+    search.mockReset();
+    startOwnStockfish.mockReset().mockReturnValue({ evaluate: search, close: closeEngine });
     isBookMove.mockResolvedValue(false); // out of book unless a test says otherwise
     saveAnalysis.mockResolvedValue(undefined);
     saveGame.mockResolvedValue(undefined);
@@ -165,11 +171,11 @@ describe('POST /api/games/analyze — Vercel path (chess-api.com)', () => {
 
   // ── Integration: calculateAccuracy + getMoveQuality through a batch ─────────
   //
-  // PGN: "1. e4 e5" — 2 moves, 3 chess-api.com calls: the start position, then the
+  // PGN: "1. e4 e5" — 2 moves, 3 positions to search: the start position, then the
   // position after each move (which is also the one the next move is played from).
   //
-  // chess-api.com returns eval in pawn units (white-POV, positive = white ahead).
-  // Route converts: cpScore = data.eval * 100
+  // The engine answers in pawns (white-POV, positive = white ahead).
+  // Route converts: cpScore = pawns * 100
   //
   // Call sequence (mocked):
   //   1. Starting pos before e4    → eval: 0.0   → 0cp
@@ -184,14 +190,12 @@ describe('POST /api/games/analyze — Vercel path (chess-api.com)', () => {
   // that matches the engine's best move, so reusing the played move here (as an
   // earlier version of this mock did with e2e4) would hide the 200 cp loss.
 
-  const makeEval = (evalPawns: number, move: string) => ({
-    ok: true,
-    json: async () => ({ eval: evalPawns, move, continuationArr: [] }),
-    text: async () => '',
-  });
+  /** What our own engine answers, having searched to `depth` */
+  const makeEval = (pawns: number, bestMove: string, depth = 10) =>
+    ({ pawns, mate: null, depth, bestMove, pv: [bestMove], engine: 'Stockfish' });
 
-  function queueChessApiResponses() {
-    fetchMock
+  function queueEvaluations() {
+    search
       .mockResolvedValueOnce(makeEval(0.0, 'd2d4'))    // before e4 — engine prefers d4
       .mockResolvedValueOnce(makeEval(-2.0, 'g8f6'))   // after e4, before e5 — engine prefers Nf6
       .mockResolvedValueOnce(makeEval(-2.5, 'd2d4'));  // after e5
@@ -199,7 +203,7 @@ describe('POST /api/games/analyze — Vercel path (chess-api.com)', () => {
 
   it('moves get correct moveQuality labels from getMoveQuality', async () => {
     getGame.mockResolvedValue(gameWithPgn);
-    queueChessApiResponses();
+    queueEvaluations();
 
     const res = await POST(makeAnalyzeReq({ gameId: gameA.id }));
     const { analysis } = await res.json();
@@ -215,7 +219,7 @@ describe('POST /api/games/analyze — Vercel path (chess-api.com)', () => {
 
   it('calculateAccuracy feeds correct values: black accuracy = 100 when all moves are 0 cp loss', async () => {
     getGame.mockResolvedValue(gameWithPgn);
-    queueChessApiResponses();
+    queueEvaluations();
 
     const { analysis } = await (await POST(makeAnalyzeReq({ gameId: gameA.id }))).json();
     expect(analysis.blackAccuracy).toBe(100);
@@ -223,7 +227,7 @@ describe('POST /api/games/analyze — Vercel path (chess-api.com)', () => {
 
   it('white accuracy is below 100 when a mistake is recorded', async () => {
     getGame.mockResolvedValue(gameWithPgn);
-    queueChessApiResponses();
+    queueEvaluations();
 
     const { analysis } = await (await POST(makeAnalyzeReq({ gameId: gameA.id }))).json();
     expect(analysis.whiteAccuracy).toBeLessThan(100);
@@ -233,7 +237,7 @@ describe('POST /api/games/analyze — Vercel path (chess-api.com)', () => {
 
   it('marks game as completed and calls saveGame + clearGameProgress on full batch', async () => {
     getGame.mockResolvedValue(gameWithPgn);
-    queueChessApiResponses();
+    queueEvaluations();
 
     const { completed } = await (await POST(makeAnalyzeReq({ gameId: gameA.id }))).json();
 
@@ -244,23 +248,27 @@ describe('POST /api/games/analyze — Vercel path (chess-api.com)', () => {
 
     const [, savedGame] = saveGame.mock.calls[0];
     expect(savedGame.analysisCompleted).toBe(true);
-    expect(savedGame.analysisEngine).toBe('chess-api.com');
+    expect(savedGame.analysisEngine).toBe('Stockfish');
+    expect(savedGame.analysisDepth).toBe(10);
+    expect(closeEngine).toHaveBeenCalledOnce(); // its process doesn't outlive the batch
+    expect(fetchMock).not.toHaveBeenCalled();   // nothing is asked of stockfish.online
   });
 
-  it('does NOT call saveGame or clearGameProgress when batch is incomplete', async () => {
-    // The route sizes batches by depth to fit the 60 s limit:
-    //   depth ≤ 10 → 12 moves, ≤ 14 → 8, ≤ 18 → 5, deeper → 3.
-    // At depth 25 a batch is 3 moves, so a 4-move game is NOT finished by the
-    // first batch (the old 2-move PGN always fit in a single batch).
-    getSetting.mockImplementation(async (key: string) => {
-      if (key === 'analysis_depth') return '25';
-      if (key === 'chesscom_username') return 'testuser';
-      return null;
+  /** The batch's time is up once this many moves are done. */
+  function outOfTimeAfter(moves: number) {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    let searched = 0;
+    search.mockImplementation(async () => {
+      if (searched++ === moves) vi.setSystemTime(Date.now() + 61_000); // the start position, then one a move
+      return makeEval(0.3, 'd2d4');
     });
+  }
+  afterEach(() => { vi.useRealTimers(); });
+
+  it('does NOT call saveGame or clearGameProgress when batch is incomplete', async () => {
+    outOfTimeAfter(3);
     // 4 plies, not yet analysed (other tests mark the shared game analysed)
     getGame.mockResolvedValue({ ...gameWithPgn, pgn: '1. e4 e5 2. Nf3 Nc6', analysisCompleted: false });
-    // 3 moves in the batch: the start position, then the position after each move
-    for (let i = 0; i < 4; i++) fetchMock.mockResolvedValueOnce(makeEval(0.3, 'd2d4'));
 
     const res = await POST(makeAnalyzeReq({ gameId: gameA.id, startMoveIndex: 0 }));
     const body = await res.json();
@@ -275,9 +283,10 @@ describe('POST /api/games/analyze — Vercel path (chess-api.com)', () => {
 
   // ── The engine not answering ────────────────────────────────────────────────
 
-  describe('when chess-api.com fails to answer', () => {
-    const failure = { ok: false, status: 429, statusText: 'Too Many Requests', json: async () => ({}), text: async () => '' };
+  describe('when our own engine fails', () => {
+    const refusal = { ok: false, status: 429, headers: new Headers(), json: async () => ({}) };
     const fourPlies = { ...gameWithPgn, pgn: '1. e4 e5 2. Nf3 Nc6', analysisCompleted: false };
+    const crash = () => search.mockRejectedValueOnce(new Error('Engine process exited with code 1'));
 
     /** What stockfish.online sends back */
     const sfEval = (evalPawns: number, move: string) => ({
@@ -285,15 +294,7 @@ describe('POST /api/games/analyze — Vercel path (chess-api.com)', () => {
       status: 200,
       json: async () => ({ success: true, evaluation: evalPawns, mate: null, bestmove: `bestmove ${move}`, continuation: move }),
     });
-    /** Answers each engine API from its own queue of replies, in turn; an empty queue is a network error */
-    function engines(chessApi: object[], stockfishOnline: object[] = []) {
-      fetchMock.mockImplementation(async (url: string) => {
-        const next = (String(url).includes('stockfish.online') ? stockfishOnline : chessApi).shift();
-        if (!next) throw new TypeError('fetch failed');
-        return next;
-      });
-    }
-    const asked = () => fetchMock.mock.calls.map(([url]) => new URL(String(url)).hostname);
+    const online = (...replies: object[]) => replies.forEach(reply => fetchMock.mockResolvedValueOnce(reply));
 
     beforeEach(() => {
       vi.spyOn(console, 'log').mockImplementation(() => {});
@@ -301,24 +302,50 @@ describe('POST /api/games/analyze — Vercel path (chess-api.com)', () => {
       vi.spyOn(console, 'error').mockImplementation(() => {});
     });
 
-    it('asks stockfish.online instead, and carries on with it', async () => {
+    it('asks stockfish.online instead, for the rest of the batch', async () => {
       getGame.mockResolvedValue({ ...fourPlies, pgn: '1. e4 e5' });
-      engines([failure], [sfEval(0.3, 'd2d4'), sfEval(0.3, 'g8f6'), sfEval(0.3, 'd2d4')]);
+      crash();
+      online(sfEval(0.3, 'd2d4'), sfEval(0.3, 'g8f6'), sfEval(0.3, 'd2d4'));
 
       const body = await (await POST(makeAnalyzeReq({ gameId: gameA.id }))).json();
 
       expect(body).toMatchObject({ completed: true, stalled: false });
       expect(body.analysis.moves.map((m: { move: string }) => m.move)).toEqual(['e4', 'e5']);
       expect(body.analysis.moves.map((m: { bestMove: string }) => m.bestMove)).toEqual(['d2d4', 'g8f6']);
-      // chess-api.com once; after that it is passed over rather than waited on for every position
-      expect(asked()).toEqual(['chess-api.com', 'stockfish.online', 'stockfish.online', 'stockfish.online']);
+      expect(search).toHaveBeenCalledOnce(); // not tried again for every position
+      expect(closeEngine).toHaveBeenCalledOnce();
       expect(body.analysis.engine).toBe('stockfish.online');
       expect(saveGame.mock.calls[0][1].analysisEngine).toBe('stockfish.online');
     });
 
-    it('asks again once when neither engine answers, and carries on when the second try does', async () => {
+    it('does so when the engine can’t even be started', async () => {
       getGame.mockResolvedValue({ ...fourPlies, pgn: '1. e4 e5' });
-      engines([failure], [failure, sfEval(0.3, 'd2d4'), sfEval(0.3, 'g8f6'), sfEval(0.3, 'd2d4')]);
+      startOwnStockfish.mockImplementation(() => { throw new Error('spawn ENOENT'); });
+      online(sfEval(0.3, 'd2d4'), sfEval(0.3, 'g8f6'), sfEval(0.3, 'd2d4'));
+
+      const body = await (await POST(makeAnalyzeReq({ gameId: gameA.id }))).json();
+
+      expect(body).toMatchObject({ completed: true, stalled: false });
+      expect(startOwnStockfish).toHaveBeenCalledOnce();
+    });
+
+    it('records the depth really searched, not the one asked for: stockfish.online stops at 15', async () => {
+      getSetting.mockImplementation(async (key: string) => (key === 'analysis_depth' ? '18' : 'testuser'));
+      getGame.mockResolvedValue({ ...fourPlies, pgn: '1. e4 e5' });
+      crash();
+      online(sfEval(0.3, 'd2d4'), sfEval(0.3, 'g8f6'), sfEval(0.3, 'd2d4'));
+
+      const body = await (await POST(makeAnalyzeReq({ gameId: gameA.id }))).json();
+
+      expect(body.analysis.depth).toBe(15);
+      expect(saveAnalysis.mock.calls[0][1].depth).toBe(15);
+      expect(saveGame.mock.calls[0][1].analysisDepth).toBe(15);
+    });
+
+    it('asks again once when stockfish.online doesn’t answer either, and carries on when the second try does', async () => {
+      getGame.mockResolvedValue({ ...fourPlies, pgn: '1. e4 e5' });
+      crash();
+      online(refusal, sfEval(0.3, 'd2d4'), sfEval(0.3, 'g8f6'), sfEval(0.3, 'd2d4'));
 
       const body = await (await POST(makeAnalyzeReq({ gameId: gameA.id }))).json();
 
@@ -326,15 +353,14 @@ describe('POST /api/games/analyze — Vercel path (chess-api.com)', () => {
       expect(body.analysis.moves.map((m: { move: string }) => m.move)).toEqual(['e4', 'e5']);
     });
 
-    it('measures a move with one engine: when chess-api.com fails between its two positions, the one before is asked of stockfish.online too', async () => {
+    it('measures a move with one engine: when ours fails between its two positions, the one before is asked of stockfish.online too', async () => {
       getGame.mockResolvedValue({ ...fourPlies, pgn: '1. e4 e5' });
-      engines(
-        [makeEval(1.0, 'd2d4'), failure],     // e4 before: +1.0 says chess-api.com; e4 after: refused
-        [
-          sfEval(0.2, 'e7e5'),                 // e4 after (and e5 before)
-          sfEval(0.2, 'g1f3'),                 // e4 before, again: +0.2 says stockfish.online
-          sfEval(0.2, 'd2d4'),                 // e5 after
-        ],
+      search.mockResolvedValueOnce(makeEval(1.0, 'd2d4')); // e4 before: +1.0 says our engine
+      crash();                                             // e4 after
+      online(
+        sfEval(0.2, 'e7e5'),                 // e4 after (and e5 before)
+        sfEval(0.2, 'g1f3'),                 // e4 before, again: +0.2 says stockfish.online
+        sfEval(0.2, 'd2d4'),                 // e5 after
       );
 
       const body = await (await POST(makeAnalyzeReq({ gameId: gameA.id }))).json();
@@ -346,100 +372,77 @@ describe('POST /api/games/analyze — Vercel path (chess-api.com)', () => {
 
     it('stops at that move if stockfish.online can’t evaluate the position before it', async () => {
       getGame.mockResolvedValue(fourPlies);
-      engines([makeEval(1.0, 'd2d4'), failure], [sfEval(0.2, 'e7e5'), failure, failure]);
+      search.mockResolvedValueOnce(makeEval(1.0, 'd2d4'));
+      crash();
+      online(sfEval(0.2, 'e7e5'), refusal, refusal);
 
       const body = await (await POST(makeAnalyzeReq({ gameId: gameA.id }))).json();
 
       expect(body).toMatchObject({ completed: false, stalled: true, nextMoveIndex: 0 });
     });
 
-    it('names both engines when they shared the game, across batches', async () => {
+    it('starts our own engine afresh for the next batch, and names every engine and the shallowest depth, across batches', async () => {
+      getSetting.mockImplementation(async (key: string) => (key === 'analysis_depth' ? '18' : 'testuser'));
       getGame.mockResolvedValue({ ...fourPlies, pgn: '1. e4 e5' });
       getAnalysis.mockResolvedValue({
-        engine: 'chess-api.com',
+        engine: 'stockfish.online',
+        depth: 15,
         moves: [{ moveNumber: 1, color: 'white', move: 'e4', centipawnLoss: 0, gradedLoss: 0 }],
       });
-      engines([failure], [sfEval(0.3, 'g8f6'), sfEval(0.3, 'd2d4')]);
+      search.mockResolvedValue(makeEval(0.3, 'g8f6', 18));
 
       const body = await (await POST(makeAnalyzeReq({ gameId: gameA.id, startMoveIndex: 1 }))).json();
 
       expect(body).toMatchObject({ completed: true, stalled: false });
-      expect(body.analysis.engine).toBe('chess-api.com + stockfish.online');
-      expect(saveGame.mock.calls[0][1].analysisEngine).toBe('chess-api.com + stockfish.online');
+      expect(body.analysis).toMatchObject({ engine: 'Stockfish + stockfish.online', depth: 15 });
+      expect(saveGame.mock.calls[0][1]).toMatchObject({ analysisEngine: 'Stockfish + stockfish.online', analysisDepth: 15 });
     });
 
     it('stops at a move it still can’t evaluate, never skipping it, and says where to resume', async () => {
       getGame.mockResolvedValue(fourPlies);
-      engines(
-        [makeEval(0.3, 'd2d4'), makeEval(0.3, 'e7e5'), failure], // e4 before and after; e5 after: refused
-        [failure, failure],                                     // …and by stockfish.online, twice
-      );
+      search.mockResolvedValueOnce(makeEval(0.3, 'd2d4')).mockResolvedValueOnce(makeEval(0.3, 'e7e5')); // e4 before and after
+      crash();                  // e5 after
+      online(refusal, refusal); // …and refused by stockfish.online, twice
       // (anything after would be Nf3 — it must not be reached)
 
       const body = await (await POST(makeAnalyzeReq({ gameId: gameA.id }))).json();
 
       expect(body).toMatchObject({ success: true, completed: false, stalled: true, nextMoveIndex: 1 });
       expect(body.analysis.moves.map((m: { move: string }) => m.move)).toEqual(['e4']);
-      expect(asked()).toEqual(['chess-api.com', 'chess-api.com', 'chess-api.com', 'stockfish.online', 'stockfish.online']);
+      expect(search).toHaveBeenCalledTimes(3);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
       expect(saveAnalysis).toHaveBeenCalledOnce();         // e4 is kept
       expect(saveGame).not.toHaveBeenCalled();             // and the game is not marked analysed
+      expect(closeEngine).toHaveBeenCalledOnce();
     });
 
-    it('stops on the position after a move too', async () => {
-      getGame.mockResolvedValue(fourPlies);
-      engines([makeEval(0.3, 'd2d4'), failure], [failure, failure]); // e4 before; e4 after: refused by both
+    it('stops at a move that takes too long, whatever is holding it up, rather than run into Vercel’s limit', async () => {
+      process.env.ANALYSIS_MOVE_LIMIT_MS = '50';
+      try {
+        getGame.mockResolvedValue(fourPlies);
+        search.mockResolvedValueOnce(makeEval(0.3, 'd2d4')).mockResolvedValueOnce(makeEval(0.3, 'e7e5'));
+        search.mockImplementationOnce(() => new Promise(() => {})); // e5 after: never answers
 
-      const body = await (await POST(makeAnalyzeReq({ gameId: gameA.id }))).json();
+        const body = await (await POST(makeAnalyzeReq({ gameId: gameA.id }))).json();
 
-      expect(body).toMatchObject({ completed: false, stalled: true, nextMoveIndex: 0 });
-    });
-
-    it('resumes from that move, keeping the moves already done', async () => {
-      getGame.mockResolvedValue({ ...fourPlies, pgn: '1. e4 e5' });
-      getAnalysis.mockResolvedValue({ moves: [{ moveNumber: 1, color: 'white', move: 'e4', centipawnLoss: 0, gradedLoss: 0 }] });
-      fetchMock.mockResolvedValueOnce(makeEval(0.3, 'g8f6')).mockResolvedValueOnce(makeEval(0.3, 'd2d4'));
-
-      const body = await (await POST(makeAnalyzeReq({ gameId: gameA.id, startMoveIndex: 1 }))).json();
-
-      expect(body).toMatchObject({ completed: true, stalled: false });
-      expect(body.analysis.moves.map((m: { move: string }) => m.move)).toEqual(['e4', 'e5']);
+        expect(body).toMatchObject({ completed: false, stalled: true, nextMoveIndex: 1 });
+        expect(body.analysis.moves.map((m: { move: string }) => m.move)).toEqual(['e4']);
+        expect(closeEngine).toHaveBeenCalledOnce();
+      } finally {
+        delete process.env.ANALYSIS_MOVE_LIMIT_MS;
+      }
     });
 
     it('writes nothing when it stops before evaluating a single move, so a finished analysis survives a failed re-run', async () => {
       getGame.mockResolvedValue({ ...fourPlies, analysisCompleted: true });
-      fetchMock.mockResolvedValue(failure);
+      crash();
+      fetchMock.mockResolvedValue(refusal);
 
       const body = await (await POST(makeAnalyzeReq({ gameId: gameA.id, startMoveIndex: 0 }))).json();
 
       expect(body).toMatchObject({ success: true, completed: false, stalled: true, nextMoveIndex: 0 });
       expect(saveAnalysis).not.toHaveBeenCalled();
       expect(saveGame).not.toHaveBeenCalled();
-    });
-
-    it('works out a final checkmate itself, which chess-api.com won’t evaluate, so the last move isn’t lost', async () => {
-      getGame.mockResolvedValue({ ...fourPlies, pgn: '1. f3 e5 2. g4 Qh4#' });
-      // Four positions go to the engine; the mate after 2...Qh4# does not
-      for (let i = 0; i < 4; i++) fetchMock.mockResolvedValueOnce(makeEval(-0.5, 'a2a3'));
-
-      const body = await (await POST(makeAnalyzeReq({ gameId: gameA.id }))).json();
-
-      expect(body).toMatchObject({ completed: true, stalled: false });
-      expect(fetchMock).toHaveBeenCalledTimes(4);
-      const mate = body.analysis.moves.at(-1);
-      expect(mate).toMatchObject({ move: 'Qh4#', evaluation: -100, centipawnLoss: 0 });
-    });
-
-    it('sends the engine positions without an en passant square, which it rejects', async () => {
-      // 1. e4 c5 2. e5 d5: exd6 e.p. is possible, so chess.js writes "d6" after 2...d5
-      getGame.mockResolvedValue({ ...fourPlies, pgn: '1. e4 c5 2. e5 d5' });
-      for (let i = 0; i < 5; i++) fetchMock.mockResolvedValueOnce(makeEval(0.3, 'a2a3'));
-
-      const body = await (await POST(makeAnalyzeReq({ gameId: gameA.id }))).json();
-
-      expect(body).toMatchObject({ completed: true, stalled: false });
-      const sent = fetchMock.mock.calls.map(([, init]) => JSON.parse(init.body).fen.split(' ')[3]);
-      expect(sent).toHaveLength(5); // the last one is the position after 2...d5
-      expect(sent.every((ep: string) => ep === '-')).toBe(true);
     });
 
     it('stops at a move whose evaluation throws, rather than skipping it', async () => {
@@ -452,14 +455,62 @@ describe('POST /api/games/analyze — Vercel path (chess-api.com)', () => {
     });
   });
 
+  it('resumes from a move, keeping the moves already done', async () => {
+    getGame.mockResolvedValue(gameWithPgn);
+    getAnalysis.mockResolvedValue({ moves: [{ moveNumber: 1, color: 'white', move: 'e4', centipawnLoss: 0, gradedLoss: 0 }] });
+    search.mockResolvedValue(makeEval(0.3, 'g8f6'));
+
+    const body = await (await POST(makeAnalyzeReq({ gameId: gameA.id, startMoveIndex: 1 }))).json();
+
+    expect(body).toMatchObject({ completed: true, stalled: false });
+    expect(body.analysis.moves.map((m: { move: string }) => m.move)).toEqual(['e4', 'e5']);
+  });
+
+  it('doesn’t put moves in twice when a batch that was stored, but whose reply was lost, is asked for again', async () => {
+    getGame.mockResolvedValue(gameWithPgn);
+    getAnalysis.mockResolvedValue({ moves: [
+      { moveNumber: 1, color: 'white', move: 'e4', centipawnLoss: 0, gradedLoss: 0 },
+      { moveNumber: 1, color: 'black', move: 'e5', centipawnLoss: 0, gradedLoss: 0 },
+    ] });
+    search.mockResolvedValue(makeEval(0.3, 'g8f6'));
+
+    const body = await (await POST(makeAnalyzeReq({ gameId: gameA.id, startMoveIndex: 1 }))).json();
+
+    expect(body.analysis.moves.map((m: { move: string }) => m.move)).toEqual(['e4', 'e5']);
+  });
+
+  it('works out a final checkmate itself, which no engine scores', async () => {
+    getGame.mockResolvedValue({ ...gameWithPgn, pgn: '1. f3 e5 2. g4 Qh4#' });
+    search.mockResolvedValue(makeEval(-0.5, 'a2a3'));
+
+    const body = await (await POST(makeAnalyzeReq({ gameId: gameA.id }))).json();
+
+    expect(body).toMatchObject({ completed: true, stalled: false });
+    expect(search).toHaveBeenCalledTimes(4); // not the mate after 2...Qh4#
+    expect(body.analysis.moves.at(-1)).toMatchObject({ move: 'Qh4#', evaluation: -100, centipawnLoss: 0 });
+  });
+
+  it('searches to the depth in Settings, and records a shallower one when time ran out on a position', async () => {
+    getSetting.mockImplementation(async (key: string) => (key === 'analysis_depth' ? '22' : 'testuser'));
+    getGame.mockResolvedValue(gameWithPgn);
+    search
+      .mockResolvedValueOnce(makeEval(0.3, 'd2d4', 22))
+      .mockResolvedValueOnce(makeEval(0.3, 'g8f6', 19))
+      .mockResolvedValueOnce(makeEval(0.3, 'd2d4', 22));
+
+    const { analysis } = await (await POST(makeAnalyzeReq({ gameId: gameA.id }))).json();
+
+    expect(search.mock.calls.map(([, depth]) => depth)).toEqual([22, 22, 22]);
+    expect(analysis.depth).toBe(19);
+  });
+
+  it('may run for the 300 s Vercel allows', () => {
+    expect(maxDuration).toBe(300);
+  });
+
   it('marks a game analysed before as not analysed while a re-run is still unfinished', async () => {
-    getSetting.mockImplementation(async (key: string) => {
-      if (key === 'analysis_depth') return '25';
-      if (key === 'chesscom_username') return 'testuser';
-      return null;
-    });
+    outOfTimeAfter(3);
     getGame.mockResolvedValue({ ...gameWithPgn, pgn: '1. e4 e5 2. Nf3 Nc6', analysisCompleted: true });
-    for (let i = 0; i < 4; i++) fetchMock.mockResolvedValueOnce(makeEval(0.3, 'd2d4'));
 
     const body = await (await POST(makeAnalyzeReq({ gameId: gameA.id, startMoveIndex: 0 }))).json();
 
@@ -469,11 +520,6 @@ describe('POST /api/games/analyze — Vercel path (chess-api.com)', () => {
   });
 
   it('finishes the game on the following batch', async () => {
-    getSetting.mockImplementation(async (key: string) => {
-      if (key === 'analysis_depth') return '25';
-      if (key === 'chesscom_username') return 'testuser';
-      return null;
-    });
     getGame.mockResolvedValue({ ...gameWithPgn, pgn: '1. e4 e5 2. Nf3 Nc6' });
     // The first batch's moves are already stored; the second batch adds the last ply.
     getAnalysis.mockResolvedValue({
@@ -483,7 +529,7 @@ describe('POST /api/games/analyze — Vercel path (chess-api.com)', () => {
         { moveNumber: 2, color: 'white', move: 'Nf3', centipawnLoss: 0 },
       ],
     });
-    fetchMock.mockResolvedValueOnce(makeEval(0.3, 'd2d4')).mockResolvedValueOnce(makeEval(0.3, 'd2d4'));
+    search.mockResolvedValueOnce(makeEval(0.3, 'd2d4')).mockResolvedValueOnce(makeEval(0.3, 'd2d4'));
 
     const body = await (await POST(makeAnalyzeReq({ gameId: gameA.id, startMoveIndex: 3 }))).json();
 
@@ -503,7 +549,7 @@ describe('POST /api/games/analyze — Vercel path (chess-api.com)', () => {
         { moveNumber: 2, color: 'white', move: 'Nf3', evaluation: 4, centipawnLoss: 100, gradedLoss: 35 },
       ],
     });
-    fetchMock.mockResolvedValueOnce(makeEval(4.0, 'b8c6')).mockResolvedValueOnce(makeEval(4.0, 'd2d4'));
+    search.mockResolvedValueOnce(makeEval(4.0, 'b8c6')).mockResolvedValueOnce(makeEval(4.0, 'd2d4'));
 
     const body = await (await POST(makeAnalyzeReq({ gameId: gameA.id, startMoveIndex: 3 }))).json();
 
@@ -512,7 +558,7 @@ describe('POST /api/games/analyze — Vercel path (chess-api.com)', () => {
 
   it('evaluates each position once: the one after a move is the one the next move is played from', async () => {
     getGame.mockResolvedValue({ ...gameWithPgn, pgn: '1. e4 e5 2. Nf3 Nc6' });
-    fetchMock
+    search
       .mockResolvedValueOnce(makeEval(0.3, 'd2d4'))    // the start
       .mockResolvedValueOnce(makeEval(0.3, 'c7c5'))    // after e4
       .mockResolvedValueOnce(makeEval(0.3, 'd2d4'))    // after e5
@@ -522,7 +568,7 @@ describe('POST /api/games/analyze — Vercel path (chess-api.com)', () => {
     const { analysis, completed } = await (await POST(makeAnalyzeReq({ gameId: gameA.id }))).json();
 
     expect(completed).toBe(true);
-    const fens = fetchMock.mock.calls.map(([, init]) => JSON.parse(init.body).fen);
+    const fens = search.mock.calls.map(([fen]) => fen);
     expect(fens).toHaveLength(5);
     expect(new Set(fens).size).toBe(5);
     // Each move's best move comes from the evaluation after the move before it
@@ -533,7 +579,7 @@ describe('POST /api/games/analyze — Vercel path (chess-api.com)', () => {
     process.env.ANALYSIS_BATCH_BUDGET_MS = '-1'; // already out of time once the first move is done
     try {
       getGame.mockResolvedValue({ ...gameWithPgn, pgn: '1. e4 e5 2. Nf3 Nc6', analysisCompleted: false });
-      fetchMock.mockResolvedValue(makeEval(0.3, 'd2d4'));
+      search.mockResolvedValue(makeEval(0.3, 'd2d4'));
 
       const body = await (await POST(makeAnalyzeReq({ gameId: gameA.id }))).json();
 
@@ -547,19 +593,11 @@ describe('POST /api/games/analyze — Vercel path (chess-api.com)', () => {
     }
   });
 
-  it('analysis includes engine: chess-api.com', async () => {
-    getGame.mockResolvedValue(gameWithPgn);
-    queueChessApiResponses();
-
-    const { analysis } = await (await POST(makeAnalyzeReq({ gameId: gameA.id }))).json();
-    expect(analysis.engine).toBe('chess-api.com');
-  });
-
   it('zeroes the loss when the player played the engine’s best move', async () => {
     getGame.mockResolvedValue(gameWithPgn);
     // Same evals as the mistake scenario, but the engine's pick for White IS e2e4,
     // so the two searches disagreeing is treated as noise.
-    fetchMock
+    search
       .mockResolvedValueOnce(makeEval(0.0, 'e2e4'))
       .mockResolvedValueOnce(makeEval(-2.0, 'g8f6'))
       .mockResolvedValueOnce(makeEval(-2.5, 'd2d4'));
@@ -573,7 +611,7 @@ describe('POST /api/games/analyze — Vercel path (chess-api.com)', () => {
   it('grades a pawn given away in a won game for less, keeping what was actually lost', async () => {
     // 1. e4 e5 2. Nf3 Nc6 with White already +5; Nf3 drops it to +4
     getGame.mockResolvedValue({ ...gameWithPgn, pgn: '1. e4 e5 2. Nf3 Nc6' });
-    fetchMock
+    search
       .mockResolvedValueOnce(makeEval(5.0, 'e2e4'))   // before e4 (e4 is the best move)
       .mockResolvedValueOnce(makeEval(5.0, 'e7e5'))   // after e4, before e5 (e5 is the best move)
       .mockResolvedValueOnce(makeEval(5.0, 'd2d4'))   // after e5, before Nf3
@@ -592,7 +630,7 @@ describe('POST /api/games/analyze — Vercel path (chess-api.com)', () => {
   describe('opening book moves', () => {
     it('are labelled "book" with zero loss, keep their evaluation, and count as perfect moves in accuracy', async () => {
       getGame.mockResolvedValue(gameWithPgn);
-      queueChessApiResponses(); // White's e4 would be a 200 cp mistake if it counted
+      queueEvaluations(); // White's e4 would be a 200 cp mistake if it counted
       isBookMove.mockImplementation(async (_fen: string, uci: string) => uci === 'e2e4');
 
       const { analysis } = await (await POST(makeAnalyzeReq({ gameId: gameA.id }))).json();
@@ -611,7 +649,7 @@ describe('POST /api/games/analyze — Vercel path (chess-api.com)', () => {
     it('count in the average as perfect moves: a book move softens a later slip rather than being ignored', async () => {
       // 1. e4 e5 2. Nf3 Nc6. White: e4 (book, would have been a 200 cp loss) then Nf3 losing 100 cp.
       getGame.mockResolvedValue({ ...gameWithPgn, pgn: '1. e4 e5 2. Nf3 Nc6' });
-      fetchMock
+      search
         .mockResolvedValueOnce(makeEval(0.0, 'd2d4'))    // before e4
         .mockResolvedValueOnce(makeEval(-2.0, 'g8f6'))   // after e4, before e5
         .mockResolvedValueOnce(makeEval(-2.0, 'd2d4'))   // after e5, before Nf3   (Black loses nothing)
@@ -635,7 +673,7 @@ describe('POST /api/games/analyze — Vercel path (chess-api.com)', () => {
 
     it('do not shield later moves: a non-book mistake still lowers accuracy', async () => {
       getGame.mockResolvedValue(gameWithPgn);
-      queueChessApiResponses();
+      queueEvaluations();
       isBookMove.mockResolvedValue(false);
 
       const { analysis } = await (await POST(makeAnalyzeReq({ gameId: gameA.id }))).json();
@@ -644,7 +682,7 @@ describe('POST /api/games/analyze — Vercel path (chess-api.com)', () => {
 
     it('are looked up by the position before the move, with the move in UCI', async () => {
       getGame.mockResolvedValue(gameWithPgn);
-      queueChessApiResponses();
+      queueEvaluations();
 
       await POST(makeAnalyzeReq({ gameId: gameA.id }));
 

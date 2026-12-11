@@ -1,34 +1,31 @@
 /**
- * Evaluates positions with a free public engine API (no key): chess-api.com,
- * and stockfish.online when chess-api.com doesn't answer. Used by game analysis
- * on Vercel and by the public blog. Server-side; the pure parsing lives in
- * lib/position-eval.ts.
+ * Evaluates positions with stockfish.online, a free public engine API (no key).
+ * It rates readers' guesses on the public blog, and stands in for our own
+ * Stockfish (lib/own-stockfish.ts) when that fails during game analysis.
+ * Server-side; the pure parsing lives in lib/position-eval.ts.
  *
- * chess-api.com can stop answering altogether -- it accepts the request, then
- * never replies -- so once it fails, stockfish.online is asked first for a few
- * minutes, rather than every position waiting out chess-api.com's timeout.
+ * (chess-api.com used to be asked first. It has hung on every request since
+ * November 2026, so it was dropped.)
  *
  * Blog readers trigger these calls (the blog is public), so they are cheap on
  * the third party by design: results are cached for a day per position and
  * search depth, and simultaneous requests for the same position share one call.
  * The cache is per server instance, which is plenty for a personal blog.
  */
-import { engineFen, parseChessApiEval, parseStockfishOnlineEval, terminalEval } from './position-eval';
+import { parseStockfishOnlineEval, terminalEval } from './position-eval';
 import type { PositionEval, PositionEvalWithLine } from './position-eval';
 
-const CHESS_API_URL = 'https://chess-api.com/v1';
 const STOCKFISH_ONLINE_URL = 'https://stockfish.online/api/s/v2.php';
 const REQUEST_TIMEOUT_MS = 8_000;
 
 /** stockfish.online refuses a depth of 16 or more. */
 export const STOCKFISH_ONLINE_MAX_DEPTH = 15;
-/** How long stockfish.online is asked first after chess-api.com fails to answer. */
-export const CHESS_API_REST_MS = 5 * 60 * 1000;
 
 export const EVAL_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 export const EVAL_CACHE_MAX_ENTRIES = 500;
 
-export type EngineName = 'chess-api.com' | 'stockfish.online';
+/** 'Stockfish' is our own copy. Older analyses may say 'chess-api.com'. */
+export type EngineName = 'Stockfish' | 'stockfish.online';
 
 /** An evaluation with the engine's best move and line, and which engine gave it. */
 export interface EngineEval extends PositionEvalWithLine {
@@ -38,35 +35,6 @@ export interface EngineEval extends PositionEvalWithLine {
 /** Positions are the same whatever the move counters say, so key on the first four FEN fields. */
 export function positionKey(fen: string, depth: number): string {
   return `${fen.trim().split(/\s+/).slice(0, 4).join(' ')}|${depth}`;
-}
-
-/** One call to chess-api.com. Throws if it can't produce an evaluation. */
-export async function fetchChessApiEval(
-  fen: string,
-  depth: number,
-  fetchFn: typeof fetch = fetch,
-  timeoutMs: number = REQUEST_TIMEOUT_MS,
-): Promise<EngineEval> {
-  const response = await fetchFn(CHESS_API_URL, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    // Without an en passant square, which the engine rejects (see engineFen)
-    body: JSON.stringify({ fen: engineFen(fen), depth }),
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-  if (!response.ok) throw new Error(`chess-api.com returned ${response.status}`);
-
-  const body = await response.json();
-  const result = parseChessApiEval(body);
-  if (!result) {
-    const reason = typeof body?.error === 'string' ? `: ${body.error}` : '';
-    throw new Error(`chess-api.com gave no evaluation${reason}`);
-  }
-  const line: unknown = body.continuationArr;
-  const pv = typeof line === 'string'
-    ? line.split(/\s+/).filter(Boolean)
-    : Array.isArray(line) ? line.filter((m): m is string => typeof m === 'string') : [];
-  return { ...result, bestMove: typeof body.move === 'string' ? body.move : '', pv, engine: 'chess-api.com' };
 }
 
 /**
@@ -92,7 +60,6 @@ async function stockfishOnlineTurn(): Promise<void> {
 /**
  * One call to stockfish.online, searching no deeper than it allows, and no
  * sooner than its rate limit allows. Throws if it can't produce an evaluation.
- * Unlike chess-api.com, it takes an en passant square.
  */
 export async function fetchStockfishOnlineEval(
   fen: string,
@@ -125,45 +92,6 @@ export async function fetchStockfishOnlineEval(
   return { ...result, depth: searched, engine: 'stockfish.online' };
 }
 
-/** Until when chess-api.com is passed over, after failing to answer (per server instance). */
-let chessApiRestingUntil = 0;
-
-export interface EngineOptions {
-  fetchFn?: typeof fetch;
-  now?: () => number;
-  timeoutMs?: number;
-  /** Ask only this engine -- to evaluate a position with the same engine as another. */
-  engine?: EngineName;
-}
-
-const message = (error: unknown) => (error instanceof Error ? error.message : String(error));
-
-/**
- * One evaluation from chess-api.com, or from stockfish.online when chess-api.com
- * fails to answer -- and for CHESS_API_REST_MS after that, when stockfish.online
- * is asked instead. Throws if no engine produced an evaluation.
- */
-export async function fetchEngineEval(fen: string, depth: number, options: EngineOptions = {}): Promise<EngineEval> {
-  const { fetchFn = fetch, now = Date.now, timeoutMs = REQUEST_TIMEOUT_MS, engine } = options;
-
-  if (engine === 'chess-api.com') return fetchChessApiEval(fen, depth, fetchFn, timeoutMs);
-  if (engine === 'stockfish.online' || now() < chessApiRestingUntil) {
-    return fetchStockfishOnlineEval(fen, depth, fetchFn, timeoutMs);
-  }
-
-  try {
-    return await fetchChessApiEval(fen, depth, fetchFn, timeoutMs);
-  } catch (chessApiError) {
-    chessApiRestingUntil = now() + CHESS_API_REST_MS;
-    console.warn(`[ENGINE] chess-api.com failed (${message(chessApiError)}); asking stockfish.online for the next ${CHESS_API_REST_MS / 60_000} minutes`);
-    try {
-      return await fetchStockfishOnlineEval(fen, depth, fetchFn, timeoutMs);
-    } catch (fallbackError) {
-      throw new Error(`No engine answered: ${message(chessApiError)}; ${message(fallbackError)}`);
-    }
-  }
-}
-
 interface CacheEntry {
   value: PositionEval;
   at: number;
@@ -179,7 +107,7 @@ export interface EvalOptions {
 
 /**
  * Evaluate a position: finished games are answered directly, repeats come from
- * the cache, and everything else asks the engines. Throws if none can be reached.
+ * the cache, and everything else asks stockfish.online. Throws if it can't be reached.
  */
 export async function getPositionEval(fen: string, depth: number, options: EvalOptions = {}): Promise<PositionEval> {
   const finished = terminalEval(fen);
@@ -194,7 +122,7 @@ export async function getPositionEval(fen: string, depth: number, options: EvalO
   const pending = inflight.get(key);
   if (pending) return pending;
 
-  const run = fetchEngineEval(fen, depth, { fetchFn: options.fetchFn, now }).then(({ pawns, mate, depth: searched }) => {
+  const run = fetchStockfishOnlineEval(fen, depth, options.fetchFn).then(({ pawns, mate, depth: searched }) => {
     const value: PositionEval = { pawns, mate, depth: searched };
     cache.delete(key); // re-insert so the oldest-first eviction below sees it as newest
     cache.set(key, { value, at: now() });
@@ -212,10 +140,9 @@ export async function getPositionEval(fen: string, depth: number, options: EvalO
   }
 }
 
-/** Forget everything cached, that chess-api.com failed, and when stockfish.online was last asked — for tests. */
+/** Forget everything cached, and when stockfish.online was last asked — for tests. */
 export function resetPositionEvalCache(): void {
   cache.clear();
   inflight.clear();
-  chessApiRestingUntil = 0;
   stockfishOnlineNextAt = 0;
 }

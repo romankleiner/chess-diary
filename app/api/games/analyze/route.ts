@@ -5,7 +5,9 @@ import { Stockfish } from '@se-oss/stockfish';
 import { calculateAccuracy, getMoveQuality, gradedCpLoss } from '@/lib/analysis-utils';
 import { isBookMove } from '@/lib/opening-book';
 import { terminalEval } from '@/lib/position-eval';
-import { fetchEngineEval, type EngineName } from '@/lib/position-eval-server';
+import { fetchStockfishOnlineEval, type EngineEval, type EngineName } from '@/lib/position-eval-server';
+import { startOwnStockfish, type OwnStockfish } from '@/lib/own-stockfish';
+import { within } from '@/lib/within';
 import {
   setProgress as setInMemProgress,
   clearProgress as clearInMemProgress,
@@ -52,58 +54,84 @@ export async function GET(request: NextRequest) {
   }
 }
 
-// ========== ENGINE API EVALUATION (for Vercel) ==========
+// ========== BATCHED ANALYSIS (for Vercel) ==========
 
-/** Pause before asking the engines a second time when none of them answers. */
+/** Pause before asking for a position a second time when neither engine evaluates it. */
 const ENGINE_RETRY_PAUSE_MS = Number(process.env.ENGINE_RETRY_PAUSE_MS ?? 1500);
-/** Per call -- don't let one hung request stall the batch. */
-const ENGINE_TIMEOUT_MS = 10_000;
+/** The longest our own engine searches one position: it answers with the depth it got to by then. */
+const SEARCH_LIMIT_MS = 10_000;
+/** Per call to stockfish.online -- don't let one hung request stall the batch. */
+const STOCKFISH_ONLINE_TIMEOUT_MS = 10_000;
 
 interface MoveEval {
   /** Centipawns, from White's point of view */
   score: number;
   bestMove: string;
   pv: string[];
-  /** Which engine answered; none for a position the game ended in */
+  /** Which engine answered, and how deep it searched; none for a position the game ended in */
   engine?: EngineName;
+  depth?: number;
 }
+
+const toMoveEval = (e: EngineEval): MoveEval =>
+  ({ score: e.pawns * 100, bestMove: e.bestMove, pv: e.pv, engine: e.engine, depth: e.depth ?? undefined });
 
 /**
- * One evaluation: from chess-api.com, or from stockfish.online when chess-api.com
- * fails to answer (see fetchEngineEval) -- asked again once after a pause if neither
- * does. They refuse at times, most likely rate limiting after many calls in a row,
- * and a second try often works. `engine` asks that one engine only.
- *
- * A position the game has ended in is worked out here instead (terminalEval):
- * chess-api.com answers checkmate or stalemate with an error, which left the last
- * move of every game ending in mate unanalysed, and now would stop the analysis there.
+ * The engines of one batch: our own Stockfish, started with the first position,
+ * and stockfish.online from the first time that fails until the batch is over
+ * (the next batch starts our own afresh).
  */
-async function evaluatePosition(fen: string, depth: number, engine?: EngineName): Promise<MoveEval | null> {
-  const finished = terminalEval(fen);
-  if (finished) return { score: finished.pawns * 100, bestMove: '', pv: [] };
-  for (let attempt = 1; attempt <= 2; attempt++) {
-    if (attempt > 1) await new Promise(resolve => setTimeout(resolve, ENGINE_RETRY_PAUSE_MS));
-    try {
-      const result = await fetchEngineEval(fen, depth, { timeoutMs: ENGINE_TIMEOUT_MS, engine });
-      return { score: result.pawns * 100, bestMove: result.bestMove, pv: result.pv, engine: result.engine };
-    } catch (error) {
-      console.warn(`[ENGINE] Try ${attempt} failed:`, error instanceof Error ? error.message : error);
-    }
-  }
-  return null;
+function batchEngines() {
+  let own: OwnStockfish | null = null;
+  let ownFailed = false;
+
+  const close = () => {
+    ownFailed = true; // not to be started again, by an evaluation given up on
+    own?.close();
+    own = null;
+  };
+
+  return {
+    close,
+    /**
+     * One evaluation, or null if no engine gave one, asked twice. A position the game
+     * has ended in is worked out here instead (terminalEval): the engines don't say who won.
+     */
+    async evaluate(fen: string, depth: number): Promise<MoveEval | null> {
+      const finished = terminalEval(fen);
+      if (finished) return { score: finished.pawns * 100, bestMove: '', pv: [] };
+
+      for (let attempt = 1; attempt <= 2; attempt++) {
+        if (attempt > 1) await new Promise(resolve => setTimeout(resolve, ENGINE_RETRY_PAUSE_MS));
+        if (!ownFailed) {
+          try {
+            own ??= startOwnStockfish();
+            return toMoveEval(await own.evaluate(fen, depth, SEARCH_LIMIT_MS));
+          } catch (error) {
+            console.warn('[ENGINE] Our Stockfish failed, using stockfish.online for this batch:', error instanceof Error ? error.message : error);
+            close();
+          }
+        }
+        try {
+          return toMoveEval(await fetchStockfishOnlineEval(fen, depth, fetch, STOCKFISH_ONLINE_TIMEOUT_MS));
+        } catch (error) {
+          console.warn(`[ENGINE] stockfish.online, try ${attempt} failed:`, error instanceof Error ? error.message : error);
+        }
+      }
+      return null;
+    },
+  };
 }
 
-/** The engines an analysis was made with, as stored: "chess-api.com", or "chess-api.com + stockfish.online". */
-const ENGINE_ORDER: EngineName[] = ['chess-api.com', 'stockfish.online'];
-const engineLabel = (used: Set<string>) => ENGINE_ORDER.filter(e => used.has(e)).join(' + ');
+/** The engines an analysis was made with, as stored: "Stockfish", or "Stockfish + stockfish.online". */
+const engineLabel = (used: Set<string>) => [...used].sort().join(' + ');
 
-async function analyzeGameChessApiBatched(
+async function analyzeGameBatched(
   pgn: string,
   depth: number,
   userColor: 'white' | 'black',
   gameId: string,
-  startMoveIndex: number = 0,
-  batchSize: number = 10
+  startMoveIndex: number = 0
 ): Promise<{
   moves: any[];
   whiteAccuracy: number;
@@ -114,20 +142,24 @@ async function analyzeGameChessApiBatched(
   stalled: boolean;
   /** The engines the moves so far were evaluated with, earlier batches' included (see engineLabel) */
   engine: string;
+  /** The shallowest any of those moves was searched, which can be less than was asked for */
+  depth: number;
 }> {
-  console.log(`[CHESS-API] Batch analysis starting at move ${startMoveIndex}, batch size ${batchSize}`);
+  console.log(`[BATCH] Batch analysis starting at move ${startMoveIndex}`);
   const chess = new Chess();
   chess.loadPgn(pgn);
   const history = chess.history({ verbose: true });
   
-  console.log('[CHESS-API] Total moves in game:', history.length);
+  console.log('[BATCH] Total moves in game:', history.length);
   
   // Load existing analysis if any
   const existingAnalysis = await getAnalysis(gameId);
   
   // Only keep existing moves if we're continuing a batch (startMoveIndex > 0)
   // If starting from 0, this is a fresh analysis or re-analysis
-  const existingMoves = (startMoveIndex > 0 && existingAnalysis?.moves) ? existingAnalysis.moves : [];
+  // Only those before startMoveIndex: a batch whose moves were stored but whose reply
+  // was lost is asked for again, and its moves must not go in twice
+  const existingMoves = (startMoveIndex > 0 && existingAnalysis?.moves) ? existingAnalysis.moves.slice(0, startMoveIndex) : [];
   
   // Replay to the start position
   chess.reset();
@@ -142,6 +174,9 @@ async function analyzeGameChessApiBatched(
   const enginesUsed = new Set<string>(
     startMoveIndex > 0 && typeof existingAnalysis?.engine === 'string' ? existingAnalysis.engine.split(' + ') : [],
   );
+  // How deep each evaluation went, the shallowest of earlier batches included
+  const depthsSearched: number[] =
+    startMoveIndex > 0 && typeof existingAnalysis?.depth === 'number' ? [existingAnalysis.depth] : [];
   
   // Re-calculate losses from existing moves (graded as getAnalysis read them)
   for (const move of existingMoves) {
@@ -153,8 +188,6 @@ async function analyzeGameChessApiBatched(
     }
   }
   
-  const endMoveIndex = Math.min(startMoveIndex + batchSize, history.length);
-
   await setProgress(gameId, startMoveIndex, history.length);
 
   // A move the engine can't evaluate is never skipped -- that used to leave gaps
@@ -162,21 +195,24 @@ async function analyzeGameChessApiBatched(
   // it instead, and the caller resumes from there.
   let stoppedAt: number | null = null;
 
-  // No move is begun once this much of the batch's time has gone; the next batch
-  // carries on from there. A slow engine, or the spacing stockfish.online needs,
-  // must not take a batch past the 60 s Vercel allows. (Read here, for tests.)
-  const budgetMs = Number(process.env.ANALYSIS_BATCH_BUDGET_MS ?? 35_000);
+  // No move is begun once this much of the batch's time has gone: the next batch
+  // carries on from there. And no move takes longer than its limit, after which the
+  // batch stops at it. Together they keep a batch well inside `maxDuration`, however
+  // the engines behave. (Read here, for tests.)
+  const budgetMs = Number(process.env.ANALYSIS_BATCH_BUDGET_MS ?? 60_000);
+  const moveLimitMs = Number(process.env.ANALYSIS_MOVE_LIMIT_MS ?? 90_000);
   const batchStarted = Date.now();
-  let endAt = endMoveIndex;
+  let endAt = history.length;
+  const engines = batchEngines();
 
   // The position after a move is the one the next move is played from, so its
   // evaluation serves for both: half the engine calls, and no two evaluations of
   // the same position to disagree
   let carried: MoveEval | null = null;
 
-  for (let i = startMoveIndex; i < endMoveIndex; i++) {
+  for (let i = startMoveIndex; i < history.length; i++) {
     if (i > startMoveIndex && Date.now() - batchStarted > budgetMs) {
-      console.log(`[CHESS-API] Out of time after ${i - startMoveIndex} moves: the next batch carries on from move ${i + 1}`);
+      console.log(`[BATCH] Out of time after ${i - startMoveIndex} moves: the next batch carries on from move ${i + 1}`);
       endAt = i;
       break;
     }
@@ -185,6 +221,10 @@ async function analyzeGameChessApiBatched(
     const isWhiteMove = chess.turn() === 'w';
 
     await setProgress(gameId, i + 1, history.length);
+
+    const moveStarted = Date.now();
+    const evaluatePosition = (fen: string) =>
+      within(engines.evaluate(fen, depth), moveLimitMs - (Date.now() - moveStarted), `Move ${i + 1}`);
 
     try {
       const fenBefore = chess.fen();
@@ -198,36 +238,39 @@ async function analyzeGameChessApiBatched(
       const isBook = await isBookMove(fenBefore, uciPlayed);
       // ── End book detection ────────────────────────────────────────────────
 
-      let evalBefore = carried ?? await evaluatePosition(fenBefore, depth);
+      let evalBefore = carried ?? await evaluatePosition(fenBefore);
 
       if (!evalBefore) {
-        console.log(`[CHESS-API] Stopping at move ${i + 1}: no evaluation of the position before it`);
+        console.log(`[BATCH] Stopping at move ${i + 1}: no evaluation of the position before it`);
         stoppedAt = i;
         break;
       }
 
       chess.move(move.san);
       const fenAfter = chess.fen();
-      const evalAfter = await evaluatePosition(fenAfter, depth);
+      const evalAfter = await evaluatePosition(fenAfter);
 
       if (!evalAfter) {
-        console.log(`[CHESS-API] Stopping at move ${i + 1}: no evaluation of the position after it`);
+        console.log(`[BATCH] Stopping at move ${i + 1}: no evaluation of the position after it`);
         stoppedAt = i;
         break;
       }
 
-      // chess-api.com failed between the two, so the other engine answered for the
-      // position after: measure the move with that one too, as two engines (searching
-      // to different depths) can disagree by more than the move lost
+      // Our engine failed between the two, so the other one answered for the position
+      // after: measure the move with that one too, as two engines (searching to
+      // different depths) can disagree by more than the move lost
       if (evalBefore.engine && evalAfter.engine && evalBefore.engine !== evalAfter.engine) {
-        evalBefore = await evaluatePosition(fenBefore, depth, evalAfter.engine);
+        evalBefore = await evaluatePosition(fenBefore);
         if (!evalBefore) {
-          console.log(`[CHESS-API] Stopping at move ${i + 1}: no evaluation of the position before it from ${evalAfter.engine}`);
+          console.log(`[BATCH] Stopping at move ${i + 1}: no evaluation of the position before it from ${evalAfter.engine}`);
           stoppedAt = i;
           break;
         }
       }
-      for (const { engine } of [evalBefore, evalAfter]) if (engine) enginesUsed.add(engine);
+      for (const { engine, depth: searched } of [evalBefore, evalAfter]) {
+        if (engine) enginesUsed.add(engine);
+        if (searched !== undefined) depthsSearched.push(searched);
+      }
 
       // Both engines return evaluations from white's perspective.
       // evalBefore and evalAfter are both in centipawns, white-POV.
@@ -255,7 +298,7 @@ async function analyzeGameChessApiBatched(
       // lost nothing. Evaluation is stored normally so the eval chart has no gaps.
       if (isBook) {
         cpLoss = 0;
-        console.log(`[CHESS-API] Move ${i + 1} (${move.san}) is a book move — eval stored, counted as a perfect move`);
+        console.log(`[BATCH] Move ${i + 1} (${move.san}) is a book move — eval stored, counted as a perfect move`);
       }
 
       // Store evaluation in pawn units for display
@@ -288,14 +331,15 @@ async function analyzeGameChessApiBatched(
         moveQuality: isBook ? 'book' : getMoveQuality(gradedLoss),
       });
 
-      console.log(`[CHESS-API] Move ${i + 1}/${history.length} analyzed: ${move.san}, CP loss = ${cpLoss}${isBook ? ' (book)' : ''}`);
+      console.log(`[BATCH] Move ${i + 1}/${history.length} analyzed: ${move.san}, CP loss = ${cpLoss}${isBook ? ' (book)' : ''}`);
       carried = evalAfter;
     } catch (error) {
-      console.error(`[CHESS-API] Error analyzing move ${i + 1}, stopping there:`, error);
+      console.error(`[BATCH] Error analyzing move ${i + 1}, stopping there:`, error);
       stoppedAt = i;
       break;
     }
   }
+  engines.close();
 
   const whiteAccuracy = calculateAccuracy(whiteLosses);
   const blackAccuracy = calculateAccuracy(blackLosses);
@@ -303,7 +347,7 @@ async function analyzeGameChessApiBatched(
   const nextMoveIndex = stoppedAt ?? endAt;
   const completed = !stalled && endAt >= history.length;
 
-  console.log(`[CHESS-API] Batch ${stalled ? 'stopped' : 'complete'}. Analyzed ${nextMoveIndex}/${history.length}. White: ${whiteAccuracy}%, Black: ${blackAccuracy}%`);
+  console.log(`[BATCH] Batch ${stalled ? 'stopped' : 'complete'}. Analyzed ${nextMoveIndex}/${history.length}. White: ${whiteAccuracy}%, Black: ${blackAccuracy}%`);
 
   return {
     moves: analyses,
@@ -312,7 +356,8 @@ async function analyzeGameChessApiBatched(
     completed,
     nextMoveIndex,
     stalled,
-    engine: engineLabel(enginesUsed) || 'chess-api.com',
+    engine: engineLabel(enginesUsed) || 'Stockfish',
+    depth: depthsSearched.length > 0 ? Math.min(...depthsSearched) : depth,
   };
 }
 
@@ -502,14 +547,7 @@ export async function POST(request: NextRequest) {
     let result;
     
     if (IS_VERCEL) {
-      // Batch size inversely proportional to depth to fit within the 60 s limit.
-      // Each move needs one engine call (the position after it; the one before is
-      // the previous move's), plus one to start the batch: ~1-2 s each from
-      // chess-api.com, ~2.5 s from stockfish.online (spaced to its rate limit). A batch
-      // that runs short of time ends early anyway, and the next one carries on.
-      // depth ≤10 → 12 moves/batch, depth ≤14 → 8, depth ≤18 → 5, higher → 3
-      const batchSize = depth <= 10 ? 12 : depth <= 14 ? 8 : depth <= 18 ? 5 : 3;
-      const batchResult = await analyzeGameChessApiBatched(game.pgn, depth, userColor, gameId, startMoveIndex, batchSize);
+      const batchResult = await analyzeGameBatched(game.pgn, depth, userColor, gameId, startMoveIndex);
 
       // Stopped before evaluating a single move: nothing has changed, so nothing is
       // written -- a re-analysis begun while the engine is unreachable must not
@@ -532,13 +570,13 @@ export async function POST(request: NextRequest) {
         whiteAccuracy: batchResult.whiteAccuracy,
         blackAccuracy: batchResult.blackAccuracy,
         moves: batchResult.moves,
-        depth: depth,
+        depth: batchResult.depth,
         engine: batchResult.engine,
       };
 
       if (batchResult.completed) {
         game.analysisCompleted = true;
-        game.analysisDepth = depth;
+        game.analysisDepth = batchResult.depth;
         game.analysisEngine = batchResult.engine;
         console.log(`[ANALYZE] Vercel analysis complete - set flags for game ${gameId}`);
         clearInMemProgress(gameId);
@@ -613,4 +651,6 @@ export async function POST(request: NextRequest) {
   }
 }
 
-export const maxDuration = 60; // Vercel Pro allows up to 60 s
+// The most Vercel allows on any plan with Fluid compute. A batch takes far less: see the
+// limits in analyzeGameBatched.
+export const maxDuration = 300;

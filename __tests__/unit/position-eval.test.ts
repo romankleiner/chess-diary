@@ -4,10 +4,9 @@ import {
   formatPawns,
   formatPawnsFine,
   isMatePawns,
-  parseChessApiEval,
   parseStockfishOnlineEval,
+  parseUciInfo,
   roundPawns,
-  engineFen,
   terminalEval,
 } from '@/lib/position-eval';
 
@@ -17,26 +16,6 @@ const WHITE_MATED = 'rnb1kbnr/pppp1ppp/8/4p3/6Pq/5P2/PPPPP2P/RNBQKBNR w KQkq - 1
 // Black to move and checkmated (scholar's mate).
 const BLACK_MATED = 'r1bqkb1r/pppp1Qpp/2n2n2/4p3/2B1P3/8/PPPP1PPP/RNB1K1NR b KQkq - 0 4';
 const STALEMATE = '7k/5Q2/6K1/8/8/8/8/8 b - - 0 1';
-
-// ─── the position as chess-api.com will take it ───────────────────────────────
-
-describe('engineFen', () => {
-  // After 6...d5 in a real game: exd6 e.p. is possible, so chess.js writes d6, which the engine rejects
-  const EN_PASSANT = 'r1bqkb1r/pp2pppp/1nn5/2ppP3/8/1BP2N2/PP1P1PPP/RNBQK2R w KQkq d6 0 7';
-
-  it('drops the en passant square, leaving the rest of the position as it was', () => {
-    expect(engineFen(EN_PASSANT)).toBe('r1bqkb1r/pp2pppp/1nn5/2ppP3/8/1BP2N2/PP1P1PPP/RNBQK2R w KQkq - 0 7');
-  });
-
-  it('leaves a position without one as it is', () => {
-    expect(engineFen(START_FEN)).toBe(START_FEN);
-  });
-
-  it('leaves anything that is not a full position as it is', () => {
-    expect(engineFen('')).toBe('');
-    expect(engineFen('8/8/8/8/8/8/8/8 w')).toBe('8/8/8/8/8/8/8/8 w');
-  });
-});
 
 // ─── terminal positions ───────────────────────────────────────────────────────
 
@@ -66,61 +45,42 @@ describe('terminalEval', () => {
   });
 });
 
-// ─── reading chess-api.com ────────────────────────────────────────────────────
+// ─── reading our own Stockfish ────────────────────────────────────────────────
 
-describe('parseChessApiEval', () => {
-  it('reads an ordinary evaluation (a real reply, trimmed)', () => {
-    const reply = { type: 'bestmove', depth: 10, move: 'd2d4', eval: 0.3, centipawns: '30', mate: null };
-    expect(parseChessApiEval(reply)).toEqual({ pawns: 0.3, mate: null, depth: 10 });
+describe('parseUciInfo', () => {
+  // Real output, trimmed
+  const LINE = 'info depth 18 seldepth 24 multipv 1 score cp 32 nodes 579020 nps 299544 hashfull 231 time 1933 pv f3e5 f6d7 h2h4';
+
+  it('reads the depth, the score, the best move and the line', () => {
+    expect(parseUciInfo(LINE, 'w')).toEqual({ pawns: 0.32, mate: null, depth: 18, bestMove: 'f3e5', pv: ['f3e5', 'f6d7', 'h2h4'] });
   });
 
-  it('reads a forced mate for White (mate arrives as a string)', () => {
-    const reply = { type: 'bestmove', depth: 10, eval: 100, centipawns: 10000, mate: '1' };
-    expect(parseChessApiEval(reply)).toEqual({ pawns: 100, mate: 1, depth: 10 });
+  it('turns the side to move’s score into White’s', () => {
+    expect(parseUciInfo(LINE, 'b')?.pawns).toBe(-0.32);
+    expect(parseUciInfo(LINE.replace('cp 32', 'cp -150'), 'b')?.pawns).toBe(1.5);
+    expect(parseUciInfo(LINE.replace('cp 32', 'cp 0'), 'b')?.pawns).toBe(0); // not -0
   });
 
-  it('reads a forced mate for Black as negative, whether number or string', () => {
-    expect(parseChessApiEval({ eval: -100, mate: -1 })?.mate).toBe(-1);
-    expect(parseChessApiEval({ eval: -100, mate: '-3' })?.mate).toBe(-3);
+  it('reads a forced mate, for either side, from White’s side', () => {
+    const mate = (n: number) => `info depth 18 seldepth 2 multipv 1 score mate ${n} nodes 360 time 3 pv a1a8`;
+    expect(parseUciInfo(mate(1), 'w')).toMatchObject({ pawns: 100, mate: 1 });
+    expect(parseUciInfo(mate(3), 'b')).toMatchObject({ pawns: -100, mate: -3 });
+    expect(parseUciInfo(mate(-2), 'b')).toMatchObject({ pawns: 100, mate: 2 });
   });
 
-  it('treats a missing or empty mate as no mate', () => {
-    expect(parseChessApiEval({ eval: 0.5 })?.mate).toBeNull();
-    expect(parseChessApiEval({ eval: 0.5, mate: '' })?.mate).toBeNull();
-    expect(parseChessApiEval({ eval: 0.5, mate: 'soon' })?.mate).toBeNull();
-  });
-
-  it('rejects its error replies, which arrive as HTTP 200', () => {
-    expect(parseChessApiEval({ type: 'error', error: 'INVALID_INPUT', text: 'move must not be undefined' })).toBeNull();
-    expect(parseChessApiEval({ type: 'error', error: 'INVALID_FEN', eval: 0 })).toBeNull();
-  });
-
-  it('rejects a reply with no usable evaluation', () => {
-    expect(parseChessApiEval({})).toBeNull();
-    expect(parseChessApiEval({ eval: null })).toBeNull();
-    expect(parseChessApiEval({ eval: 'lots' })).toBeNull();
-    expect(parseChessApiEval({ eval: NaN })).toBeNull();
-  });
-
-  it('rejects anything that is not an object', () => {
-    expect(parseChessApiEval(null)).toBeNull();
-    expect(parseChessApiEval(undefined)).toBeNull();
-    expect(parseChessApiEval('0.3')).toBeNull();
-    expect(parseChessApiEval(0.3)).toBeNull();
-  });
-
-  it('accepts the older `score` field, and numeric strings', () => {
-    expect(parseChessApiEval({ score: 0.4 })?.pawns).toBe(0.4);
-    expect(parseChessApiEval({ eval: '0.4' })?.pawns).toBe(0.4);
+  it('passes over a bound, which a search cut short can end on', () => {
+    expect(parseUciInfo(LINE.replace('cp 32', 'cp 39 upperbound'), 'w')).toBeNull();
+    expect(parseUciInfo(LINE.replace('cp 32', 'cp 39 lowerbound'), 'w')).toBeNull();
   });
 
   it('keeps the evaluation inside ±100 pawns', () => {
-    expect(parseChessApiEval({ eval: 4000 })?.pawns).toBe(100);
-    expect(parseChessApiEval({ eval: -4000 })?.pawns).toBe(-100);
+    expect(parseUciInfo(LINE.replace('cp 32', 'cp 20000'), 'w')?.pawns).toBe(100);
   });
 
-  it('leaves depth null when the reply does not say', () => {
-    expect(parseChessApiEval({ eval: 0.1 })?.depth).toBeNull();
+  it('is null for anything else the engine says', () => {
+    for (const line of ['uciok', 'bestmove e2e4 ponder e7e5', 'info depth 12 currmove e2e4 currmovenumber 1', 'info string NNUE evaluation using nn-1c0.nnue', '']) {
+      expect(parseUciInfo(line, 'w')).toBeNull();
+    }
   });
 });
 
@@ -135,7 +95,7 @@ describe('parseStockfishOnlineEval', () => {
     });
   });
 
-  it('scores from White’s side whoever is to move, as chess-api.com does', () => {
+  it('scores from White’s side whoever is to move', () => {
     // Black to move and a queen up: negative, as for White to move
     const reply = { success: true, evaluation: -5.84, mate: null, bestmove: 'bestmove e8e7 ponder g1h1', continuation: 'e8e7 g1h1 d2b2' };
     expect(parseStockfishOnlineEval(reply)?.pawns).toBe(-5.84);

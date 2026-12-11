@@ -5,6 +5,7 @@ import Link from 'next/link';
 import PostGameSummaryForm from '@/components/PostGameSummaryForm';
 import BlogPostModal from '@/components/BlogPostModal';
 import { countThinkingEntries, mergeRetry, runThinkingAnalysis, summarizeRun } from '@/lib/thinking-analysis-client';
+import { runEngineAnalysis } from '@/lib/engine-analysis-client';
 import { SHORT_GAME_MOVES, splitVeryShortGames } from '@/lib/game-status';
 
 interface Game {
@@ -19,11 +20,6 @@ interface Game {
   analysisDepth?: number;
   analysisEngine?: string;
 }
-
-/** Times in a row to wait for the engine service, when it stops answering, before giving up for now. */
-const ENGINE_STALL_RETRIES = 3;
-/** Seconds to wait each time. */
-const ENGINE_STALL_WAIT_S = 20;
 
 function getResultBadge(result: string | null): { label: string; className: string } | null {
   switch (result?.toLowerCase()) {
@@ -194,59 +190,9 @@ export default function GamesPage() {
         }
       }, 2000);
 
-      // Loop through batches until the server reports completed. When the engine
-      // service stops answering, the server stops the batch at that move rather than
-      // skipping it (`stalled`): wait, then resume from there -- a few times in a row
-      // at most, after which the moves done so far stay for a later run to finish.
-      let startMoveIndex = 0;
-      let completed = false;
-      let stallsInARow = 0;
-      while (!completed) {
-        const response = await fetch('/api/games/analyze', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ gameId, startMoveIndex }),
-        });
-
-        // Vercel (and other proxies) can return a plain-text 504 when the
-        // function times out — calling .json() on that throws a parse error.
-        // Always read as text first, then try to parse as JSON.
-        const rawText = await response.text();
-        let data: any;
-        try {
-          data = JSON.parse(rawText);
-        } catch {
-          // Non-JSON body — most likely a gateway timeout from Vercel
-          const msg = response.status === 504
-            ? 'Analysis timed out. Try a shallower depth in Settings, then retry.'
-            : `Server returned ${response.status}: ${rawText.slice(0, 120)}`;
-          alert(msg);
-          return;
-        }
-
-        if (!data.success) {
-          alert(data.error || 'Analysis failed');
-          return;
-        }
-        if (data.stalled) {
-          // A stall after progress starts the count afresh
-          stallsInARow = (data.nextMoveIndex ?? startMoveIndex) > startMoveIndex ? 1 : stallsInARow + 1;
-          if (stallsInARow > ENGINE_STALL_RETRIES) {
-            const move = Math.floor((data.nextMoveIndex ?? startMoveIndex) / 2) + 1;
-            alert(`The engine service has stopped answering, so the analysis stopped at move ${move}. ` +
-              'The moves analysed so far are kept: analyse the game again later to finish it.');
-            await loadGames();
-            return;
-          }
-          showToast(`⏳ The engine isn't answering, trying again in ${ENGINE_STALL_WAIT_S} s`);
-          await new Promise(resolve => setTimeout(resolve, ENGINE_STALL_WAIT_S * 1000));
-        } else {
-          stallsInARow = 0;
-        }
-        completed = data.completed;
-        startMoveIndex = data.nextMoveIndex ?? startMoveIndex;
-      }
-      showToast(`✅ Analysis complete!`);
+      const run = await runEngineAnalysis(gameId, { onWait: message => showToast(`⏳ ${message}`) });
+      if (run.completed) showToast(`✅ Analysis complete!`);
+      else alert(run.message);
       await loadGames();
     } catch (error) {
       console.error('[FRONTEND] Error analyzing game:', error);

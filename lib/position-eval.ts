@@ -3,23 +3,17 @@
  * and the server. (Fetching them from the engine API lives in
  * lib/position-eval-server.ts.)
  *
- * The engine API is chess-api.com. What it actually does, which this module
- * has to cope with:
- *   - `eval` is in pawns from WHITE's point of view, whoever is to move.
- *   - A forced mate comes back as eval ±100 with a signed `mate` count
- *     (negative = Black mates); the count may be a number or a string.
- *   - A position that is already checkmate or stalemate is NOT evaluated: it
- *     answers HTTP 200 with `type: "error"` and no eval. A reader's move can
- *     produce exactly such a position, so those are worked out here instead.
- *
- * When chess-api.com doesn't answer, stockfish.online stands in for it. Its replies:
- *   - `evaluation` is in pawns from WHITE's point of view too.
+ * Two engines are read here: our own Stockfish (lib/own-stockfish.ts), in UCI,
+ * and stockfish.online, whose replies:
+ *   - `evaluation` is in pawns from WHITE's point of view, whoever is to move.
  *   - A forced mate comes back as `evaluation: null` with a signed `mate` count
  *     (negative = Black mates), a number or a string; `mate: 0` is a finished
  *     game, checkmate or stalemate alike.
  *   - `bestmove` reads "bestmove e2e4 ponder e7e5", and `continuation` is the
  *     line as one string of moves.
  *   - It refuses a depth of 16 or more.
+ *
+ * Neither says who won a finished game, so those are worked out here (terminalEval).
  */
 import { Chess } from 'chess.js';
 
@@ -42,7 +36,7 @@ export const MATE_THRESHOLD_PAWNS = 90;
 export const isMatePawns = (pawns: number): boolean => Math.abs(pawns) >= MATE_THRESHOLD_PAWNS;
 
 /**
- * The evaluation of a position the engine API refuses to look at because the
+ * The evaluation of a position there is nothing left to search in, because the
  * game is over: checkmate (won for the side that just moved) or a draw
  * (stalemate, insufficient material, fifty-move rule). null if play continues,
  * or if `fen` is not a valid position.
@@ -62,41 +56,6 @@ export function terminalEval(fen: string): PositionEval | null {
   return null;
 }
 
-/**
- * A position as chess-api.com will take it: without an en passant square. It
- * rejects any position that has one ("INVALID_FEN_VALIDATION_ERROR"), even a
- * correct one -- and chess.js only writes one when the capture is really there
- * (exd6 after ...d5, say). The engine then overlooks that one capture, which is
- * better than no evaluation at all: it used to leave both moves around such a
- * position unanalysed. Anything that isn't a full FEN is returned as it is.
- */
-export function engineFen(fen: string): string {
-  const fields = fen.trim().split(/\s+/);
-  if (fields.length < 4 || fields[3] === '-') return fen;
-  fields[3] = '-';
-  return fields.join(' ');
-}
-
-/**
- * Read a chess-api.com response body. Returns null for anything that is not a
- * usable evaluation, including its error replies (which arrive as HTTP 200).
- */
-export function parseChessApiEval(body: unknown): PositionEval | null {
-  if (!body || typeof body !== 'object') return null;
-  const data = body as Record<string, unknown>;
-  if (data.type === 'error') return null;
-
-  const raw = data.eval ?? data.score;
-  const pawns = typeof raw === 'string' ? Number(raw) : raw;
-  if (typeof pawns !== 'number' || !Number.isFinite(pawns)) return null;
-
-  return {
-    pawns: Math.max(-MATE_PAWNS, Math.min(MATE_PAWNS, pawns)),
-    mate: readMateCount(data.mate),
-    depth: typeof data.depth === 'number' ? data.depth : null,
-  };
-}
-
 /** An evaluation with the move the engine would play and the line it expects, in UCI. */
 export interface PositionEvalWithLine extends PositionEval {
   /** '' when the engine named none */
@@ -104,7 +63,7 @@ export interface PositionEvalWithLine extends PositionEval {
   pv: string[];
 }
 
-/** A move count, as either engine API writes it: a number or a string. null if absent or unreadable. */
+/** A move count, as stockfish.online writes it: a number or a string. null if absent or unreadable. */
 function readMateCount(raw: unknown): number | null {
   if (raw === null || raw === undefined || raw === '') return null;
   const parsed = Number(raw);
@@ -138,6 +97,27 @@ export function parseStockfishOnlineEval(body: unknown): PositionEvalWithLine | 
   const pv = typeof data.continuation === 'string' ? data.continuation.split(/\s+/).filter(Boolean) : [];
 
   return { pawns, mate, depth: null, bestMove: named && named !== '(none)' ? named : '', pv };
+}
+
+/**
+ * Read one line of a UCI engine's output while it searches a position with `turn`
+ * to move: "info depth 18 … score cp 32 … pv e2e4 e7e5 …". The engine scores from
+ * the side to move; the result is White's point of view, like everything here.
+ * Returns null for any other line, and for a bound ("score cp 39 upperbound"),
+ * which a search cut short can end on: the true score is only known to be past it.
+ */
+export function parseUciInfo(line: string, turn: 'w' | 'b'): PositionEvalWithLine | null {
+  const found = line.match(/^info depth (\d+) .*?\bscore (cp|mate) (-?\d+)(?! (?:lower|upper)bound)\b.*? pv (.+)$/);
+  if (!found) return null;
+  const [, depth, kind, raw, pv] = found;
+  const score = Number(raw) * (turn === 'w' ? 1 : -1) || 0; // never -0
+  return {
+    pawns: kind === 'mate' ? Math.sign(score) * MATE_PAWNS : Math.max(-MATE_PAWNS, Math.min(MATE_PAWNS, score / 100)),
+    mate: kind === 'mate' ? score : null,
+    depth: Number(depth),
+    bestMove: pv.split(' ')[0],
+    pv: pv.trim().split(/\s+/),
+  };
 }
 
 /**
