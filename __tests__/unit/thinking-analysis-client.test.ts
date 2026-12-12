@@ -58,9 +58,10 @@ const sleepFn = vi.fn(async (_ms: number) => {});
 
 beforeEach(() => sleepFn.mockClear());
 
+// One at a time, so that the scripted replies go to the entries in order
 const run = (replies: Reply[], extra: Record<string, unknown> = {}) => {
   const fetchMock = scriptedFetch(replies);
-  const promise = runThinkingAnalysis({ gameId: 'g1', fetchFn: fetchMock.fetchFn, sleepFn, ...extra });
+  const promise = runThinkingAnalysis({ gameId: 'g1', fetchFn: fetchMock.fetchFn, sleepFn, concurrency: 1, ...extra });
   return { ...fetchMock, promise };
 };
 
@@ -318,6 +319,104 @@ describe('runThinkingAnalysis — retry pass over specific entries', () => {
 
     expect(result.fatal).toBe('Game not found');
     expect(result.failures.map(f => f.index)).toEqual([1, 2, 3]);
+  });
+});
+
+// ─── several entries at a time ────────────────────────────────────────────────
+
+describe('runThinkingAnalysis — several entries at a time', () => {
+  /** A fetch whose requests wait until the test answers them. */
+  function heldFetch() {
+    const waiting = new Map<number, (reply: Reply) => void>();
+    const asked: number[] = [];
+    const fetchFn = ((_url: unknown, init?: RequestInit) => {
+      const index: number = JSON.parse(String(init?.body)).entryIndex;
+      asked.push(index);
+      return new Promise((resolve, reject) =>
+        waiting.set(index, reply => {
+          waiting.delete(index);
+          if (reply instanceof Error) return reject(reply);
+          const { status = 200, body } = reply as { status?: number; body: unknown };
+          resolve({ ok: status < 300, status, json: async () => body });
+        })
+      );
+    }) as unknown as typeof fetch;
+    const settle = () => new Promise(resolve => setTimeout(resolve, 0));
+    const answer = async (index: number, reply: Reply) => {
+      waiting.get(index)!(reply);
+      await settle();
+    };
+    return { fetchFn, asked, answer, running: () => [...waiting.keys()].sort() };
+  }
+
+  it('keeps three going, starting the next as soon as any finishes', async () => {
+    const { fetchFn, asked, answer, running } = heldFetch();
+    const onProgress = vi.fn();
+    const promise = runThinkingAnalysis({ gameId: 'g1', total: 5, fetchFn, sleepFn, onProgress });
+
+    expect(running()).toEqual([0, 1, 2]);
+    await answer(1, entry(1, 5));
+    expect(running()).toEqual([0, 2, 3]);
+    await answer(3, entry(3, 5));
+    await answer(4, entry(4, 5)); // the last entry, while earlier ones are still going
+    expect(running()).toEqual([0, 2]);
+    await answer(2, entry(2, 5));
+    await answer(0, entry(0, 5));
+
+    expect(await promise).toEqual({ total: 5, analyzed: 5, skipped: 0, failures: [] });
+    expect(asked).toEqual([0, 1, 2, 3, 4]); // each exactly once
+    expect(onProgress.mock.calls).toEqual([[1, 5], [2, 5], [3, 5], [4, 5], [5, 5]]); // never goes back
+  });
+
+  it('asks for the first entry alone when the number of entries is not known', async () => {
+    const { fetchFn, answer, running } = heldFetch();
+    const promise = runThinkingAnalysis({ gameId: 'g1', total: null, fetchFn, sleepFn });
+
+    expect(running()).toEqual([0]);
+    await answer(0, entry(0, 3));
+    expect(running()).toEqual([1, 2]);
+    await answer(1, entry(1, 3));
+    await answer(2, entry(2, 3));
+    expect((await promise).analyzed).toBe(3);
+  });
+
+  it('includes an entry added to the game during the run', async () => {
+    const { fetchFn, asked, answer } = heldFetch();
+    const promise = runThinkingAnalysis({ gameId: 'g1', total: 2, fetchFn, sleepFn });
+    await answer(0, entry(0, 2));
+    await answer(1, entry(1, 3));
+    await answer(2, entry(2, 3));
+    expect((await promise).total).toBe(3);
+    expect(asked).toEqual([0, 1, 2]);
+  });
+
+  it('starts nothing more after a fatal error, but keeps what was already running', async () => {
+    const { fetchFn, asked, answer } = heldFetch();
+    const promise = runThinkingAnalysis({ gameId: 'g1', total: 6, fetchFn, sleepFn });
+    await answer(1, { status: 404, body: { error: 'Game not found' } });
+    await answer(0, entry(0, 6));
+    await answer(2, entry(2, 6));
+
+    const result = await promise;
+    expect(asked).toEqual([0, 1, 2]);
+    expect(result).toMatchObject({ analyzed: 2, fatal: 'Game not found' });
+  });
+
+  it('lists failures in the order of the game, and loses none of a retry pass that had to stop', async () => {
+    const { fetchFn, answer } = heldFetch();
+    const bad = (i: number) => aiFailed(i, 9, { retryable: false, error: `no ${i}` });
+    const promise = runThinkingAnalysis({ gameId: 'g1', indices: [1, 3, 5, 7], fetchFn, sleepFn });
+    await answer(5, { status: 404, body: { error: 'Game not found' } });
+    await answer(3, bad(3));
+    await answer(1, entry(1, 9));
+
+    const result = await promise;
+    expect(result.analyzed).toBe(1);
+    expect(result.failures).toEqual([
+      { index: 3, error: 'no 3' },
+      { index: 5, error: 'Game not found' },
+      { index: 7, error: 'Game not found' },
+    ]);
   });
 });
 

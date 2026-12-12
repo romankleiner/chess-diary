@@ -220,15 +220,15 @@ export default function GamesPage() {
     setThinkingProgress(null);
 
     try {
-      // One request per entry. runThinkingAnalysis retries transient failures (not timeouts),
+      // One request per entry, three at a time. runThinkingAnalysis retries transient failures (not timeouts),
       // keeps going past an entry it can't analyse, and reports which ones failed
       // — a failed move used to be indistinguishable from a successful one.
       const onProgress = (current: number, total: number) => setThinkingProgress({ current, total });
-      // The run learns the number of entries only when the first (slow) one is
-      // done; ask for it up front so the bar says "Entry 1 of N" meanwhile.
+      // Ask for the number of entries up front: the bar can show it at once, and
+      // the run can start on several entries without waiting for the first.
       const total = await countThinkingEntries(gameId);
       if (total) onProgress(0, total);
-      let result = await runThinkingAnalysis({ gameId, onProgress });
+      let result = await runThinkingAnalysis({ gameId, total, onProgress });
 
       if (!result.fatal && result.failures.length > 0) {
         const retryNow = confirm(
@@ -394,12 +394,11 @@ export default function GamesPage() {
                   <div className="mt-2">
                     <div className="flex items-center justify-between text-sm text-gray-600 dark:text-gray-400">
                       <span>AI analyzing entries...</span>
-                      {/* current counts entries finished, so the one being worked on is the next */}
                       {thinkingProgress && thinkingProgress.total > 0 ? (
                         <span>
                           {thinkingProgress.current >= thinkingProgress.total
                             ? 'Finishing...'
-                            : `Entry ${thinkingProgress.current + 1} of ${thinkingProgress.total}`}
+                            : `${thinkingProgress.current} of ${thinkingProgress.total} done`}
                         </span>
                       ) : (
                         <span>Starting...</span>

@@ -2,7 +2,8 @@
  * Client-side driver for the AI "thinking" analysis of a game's journal entries.
  *
  * The server analyses ONE entry per request (each needs its own function
- * invocation and time budget), so the browser loops over the entries. That loop
+ * invocation and time budget), so the browser goes through the entries, a few at
+ * a time: nearly all of the wait is the model thinking. The loop it replaced
  * used to abort the whole run on the first bad response, and it reported
  * success even when the server said an entry had failed — leaving moves
  * silently without comments. This version:
@@ -34,11 +35,19 @@ export interface ThinkingRunOptions {
   gameId: string;
   /** Re-run only these entry positions (the retry pass). Omit to run the whole game. */
   indices?: number[];
+  /** How many entries the game has, if known (countThinkingEntries). Without it the first entry is analysed alone, to find out. */
+  total?: number | null;
+  /** How many entries to analyse at the same time. */
+  concurrency?: number;
+  /** Called as each entry finishes, in whatever order they do, with how many are done. */
   onProgress?: (done: number, total: number) => void;
   fetchFn?: typeof fetch;
   sleepFn?: (ms: number) => Promise<void>;
 }
 
+// Enough to cut the wait to about a third, few enough not to run into a
+// provider's rate limit (a request that does is retried, see below).
+const CONCURRENCY = 3;
 const MAX_ATTEMPTS = 3;
 const RETRY_DELAYS_MS = [2_000, 6_000];
 // The server gives up on its own work at 290 s (DEADLINE_MS in the route) and
@@ -53,7 +62,7 @@ const TIMED_OUT = 'The request timed out; try a lower reasoning effort or a fast
 type EntryStatus = 'analyzed' | 'skipped' | 'failed';
 
 type EntryOutcome =
-  | { kind: 'done'; status: EntryStatus; completed: boolean; nextEntryIndex: number; totalEntries: number | null; error?: string }
+  | { kind: 'done'; status: EntryStatus; totalEntries: number | null; error?: string }
   | { kind: 'failed'; error: string } // the request itself kept failing
   | { kind: 'fatal'; error: string }; // retrying can't help (bad request, engine analysis missing, …)
 
@@ -100,8 +109,6 @@ async function requestEntry(
         return {
           kind: 'done',
           status,
-          completed: !!data.completed,
-          nextEntryIndex: typeof data.nextEntryIndex === 'number' ? data.nextEntryIndex : entryIndex + 1,
           totalEntries: typeof data.totalEntries === 'number' ? data.totalEntries : null,
           ...(status === 'failed' ? { error: lastError } : {}),
         };
@@ -143,64 +150,56 @@ export async function countThinkingEntries(gameId: string, fetchFn: typeof fetch
 }
 
 /**
- * Analyse a game's journal entries one request at a time. Never throws:
- * everything that went wrong is in the returned result.
+ * Analyse a game's journal entries, a few at a time, one request each. Never
+ * throws: everything that went wrong is in the returned result.
  */
 export async function runThinkingAnalysis(options: ThinkingRunOptions): Promise<ThinkingRunResult> {
-  const { gameId, indices, onProgress } = options;
+  const { gameId, indices, onProgress, concurrency = CONCURRENCY } = options;
   const fetchFn = options.fetchFn ?? fetch;
   const sleepFn = options.sleepFn ?? defaultSleep;
 
-  const result: ThinkingRunResult = { total: null, analyzed: 0, skipped: 0, failures: [] };
-  let next = 0; // cursor for the whole-game pass
-  let position = 0; // cursor for the retry pass
+  const result: ThinkingRunResult = { total: options.total ?? null, analyzed: 0, skipped: 0, failures: [] };
+  let started = 0; // entries handed out so far
+  let done = 0;
 
-  while (true) {
-    const index = indices ? indices[position] : next;
-    if (index === undefined) break;
-    position++;
+  // The whole-game pass goes by the latest total, so an entry added meanwhile is
+  // included. Until the total is known there is only the first entry to ask for.
+  const count = () => (indices ? indices.length : result.total ?? 1);
 
+  const analyzeNext = async () => {
+    const position = started++;
+    const index = indices ? indices[position] : position;
     const outcome = await requestEntry(gameId, index, fetchFn, sleepFn);
 
-    if (outcome.kind === 'fatal') {
-      result.fatal = outcome.error;
-      // The entries we never got to still have no comment — don't lose track of them.
-      if (indices) {
-        for (const rest of indices.slice(position - 1)) result.failures.push({ index: rest, error: outcome.error });
-      }
-      break;
-    }
-
-    if (outcome.kind === 'failed') {
-      result.failures.push({ index, error: outcome.error });
-      if (!indices) {
-        // Without a total we can't tell where the list ends, so we can't skip past this entry.
-        if (result.total === null) {
-          result.fatal = outcome.error;
-          break;
-        }
-        next = index + 1;
-        if (next >= result.total) break;
-      }
-    } else {
+    if (outcome.kind === 'done') {
       if (outcome.totalEntries !== null) result.total = outcome.totalEntries;
       if (outcome.status === 'analyzed') result.analyzed++;
       else if (outcome.status === 'skipped') result.skipped++;
       else result.failures.push({ index, error: outcome.error ?? 'The AI request failed' });
-
-      if (!indices) {
-        if (outcome.completed) {
-          onProgress?.(index + 1, result.total ?? index + 1);
-          break;
-        }
-        next = outcome.nextEntryIndex;
+    } else {
+      if (outcome.kind === 'failed' || indices) result.failures.push({ index, error: outcome.error });
+      // Without a total we can't tell where the list ends, so we can't skip past this entry.
+      if (outcome.kind === 'fatal' || (!indices && result.total === null)) {
+        result.fatal ??= outcome.error;
+        return;
       }
     }
+    onProgress?.(++done, count());
+  };
 
-    if (indices) onProgress?.(position, indices.length);
-    else onProgress?.(index + 1, result.total ?? index + 1);
+  // Each worker takes the next entry until none are left. After a fatal error no
+  // more are started, but those already running are left to finish: they are paid for.
+  const worker = async () => {
+    while (!result.fatal && started < count()) await analyzeNext();
+  };
+  if (!indices && result.total === null) await analyzeNext();
+  await Promise.all(Array.from({ length: Math.max(1, concurrency) }, worker));
+
+  // The entries a retry pass never got to still have no comment — don't lose track of them.
+  if (result.fatal && indices) {
+    for (const index of indices.slice(started)) result.failures.push({ index, error: result.fatal });
   }
-
+  result.failures.sort((a, b) => a.index - b.index);
   return result;
 }
 

@@ -867,7 +867,7 @@ describe('analyze-thinking — real client driving the real route', () => {
     });
     fetchMock.mockResolvedValue(textResponse('A comment.'));
 
-    const result = await runThinkingAnalysis({ gameId: gameA.id, fetchFn: fetchViaRoute as typeof fetch, sleepFn: sleep });
+    const result = await runThinkingAnalysis({ gameId: gameA.id, fetchFn: fetchViaRoute as typeof fetch, sleepFn: sleep, concurrency: 1 });
 
     // Requests 3–5 are the three attempts at entry index 2 (the empty one). It is
     // reported as failed, and entry 4 is still analysed afterwards.
