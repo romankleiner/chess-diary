@@ -15,18 +15,22 @@ export interface PromptGrounding {
   lastMove?: string;
 }
 
-function lineMarkerRules(lastMove?: string): string {
+function lineMarkerRules(lastMove?: string, engineLineShown = false): string {
   // Naming the move that led here: models have marked it as a variation, and
   // replayed from the position (the other side to move) it can't be legal
   const history = lastMove
     ? `\n- Moves already played in the game are history, not variations: the opponent's last move (${lastMove}) and everything listed under "Game moves so far". Write them as plain text, for example "after ${lastMove}", and never put them in a marker.`
     : `\n- Moves already played in the game are history, not variations: write them as plain text and never put them in a marker.`;
+  // Without this exception the next rule has the model replay the engine's line too
+  const engineLine = engineLineShown
+    ? `\n- The engine's best move and main line above have already been checked and start from this position. Copy them, or the first moves of the line, into a marker as they are, without replaying them.`
+    : '';
   return `
 
 Rules for concrete moves (your analysis is checked against the rules of chess, and illegal moves are rejected):
 - The FEN above is the position BEFORE the player's move; the verified facts say whose turn it is. Treat the verified position facts as ground truth: do not place a piece on a square, or call a piece attacked, defended, hanging or pinned, unless that is consistent with them.
-- Wrap every specific move or variation you propose or discuss that has not already been played in the game in a marker. Write it in SAN, moves separated by spaces, starting from the position in the FEN above, for example [[line: Nxe5 Nxe5 d4]]. A single move is a marker too: [[line: Nf3]]. The [[line: ]] brackets are removed from the final text and only the moves remain, so write the surrounding sentence as if the moves were inline.${history}
-- Before writing a marker, check its first move against the legal-move list and replay the position move by move. If you are not certain a line is legal, describe the idea in words instead of giving moves.`;
+- Wrap every specific move or variation you propose or discuss that has not already been played in the game in a marker. Write it in SAN, moves separated by spaces, starting from the position in the FEN above, for example [[line: Nxe5 Nxe5 d4]]. A single move is a marker too: [[line: Nf3]]. The [[line: ]] brackets are removed from the final text and only the moves remain, so write the surrounding sentence as if the moves were inline.${history}${engineLine}
+- Before writing ${engineLineShown ? 'any other' : 'a'} marker, check its first move against the legal-move list and replay the position move by move. If you are not certain a line is legal, describe the idea in words instead of giving moves.`;
 }
 
 /**
@@ -107,6 +111,9 @@ Position (FEN): ${fen || 'Not available'}`;
       if (moveAnalysis.centipawnLoss !== undefined && moveAnalysis.centipawnLoss > 0) {
         prompt += `\n- Centipawn loss from best move: ${(moveAnalysis.centipawnLoss / 100).toFixed(2)} pawns (${moveAnalysis.moveQuality})`;
       }
+      // Meant to stop reasoning models spending their time working out again
+      // what the engine has already told them.
+      prompt += `\n\nTrust this engine analysis. It comes from a strong chess engine that has searched far deeper than you can, and its evaluations are from White's point of view (positive favours White). Take its moves and evaluations as given: do not recalculate or double-check them, and do not search for better moves. Put your effort into explaining, in human terms, why they hold and how they relate to the player's thinking.`;
     }
   }
 
@@ -132,7 +139,8 @@ Position (FEN): ${fen || 'Not available'}`;
   }
 
   if (grounding?.requestLineMarkers) {
-    prompt += lineMarkerRules(grounding.lastMove);
+    const engineLineShown = !!moveAnalysis?.bestMove && !isBookMove && !!grounding.engineBestMoveSan && !!grounding.engineLineSan;
+    prompt += lineMarkerRules(grounding.lastMove, engineLineShown);
   }
 
   return prompt;

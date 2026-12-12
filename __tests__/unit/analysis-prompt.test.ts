@@ -279,6 +279,38 @@ describe('buildAnalysisPrompt — grounding', () => {
     expect(prompt).toContain('Rules for concrete moves');
   });
 
+  describe('trusting the engine', () => {
+    const analysis = { evaluation_before: 0.3, bestMove: 'f3e5', principalVariation: ['f3e5', 'c6e5'], moveQuality: 'good' };
+    const san = { engineBestMoveSan: 'Nxe5', engineLineSan: '4. Nxe5 Nxe5', requestLineMarkers: true };
+    const build = (moveAnalysis: unknown, grounding: object) =>
+      buildAnalysisPrompt('t', 'Nf3', SAMPLE_FEN, moveAnalysis, 'detailed', '', grounding);
+
+    it('tells the model to take the engine’s word, and whose side the numbers are from', () => {
+      const prompt = build(analysis, san);
+      expect(prompt).toContain('Trust this engine analysis');
+      expect(prompt).toContain('do not recalculate or double-check them');
+      expect(prompt).toContain("from White's point of view");
+    });
+
+    it('lets the engine’s line be copied into a marker without replaying it, but no other line', () => {
+      const prompt = build(analysis, san);
+      expect(prompt).toContain('have already been checked');
+      expect(prompt).toContain('Before writing any other marker, check its first move');
+    });
+
+    it('says neither when there is no engine analysis, or on a book move, where it isn’t shown', () => {
+      for (const prompt of [build(null, { requestLineMarkers: true }), build({ ...analysis, moveQuality: 'book' }, san)]) {
+        expect(prompt).not.toContain('Trust this engine analysis');
+        expect(prompt).not.toContain('have already been checked');
+        expect(prompt).toContain('Before writing a marker, check its first move');
+      }
+    });
+
+    it('doesn’t call the line checked when it could not be replayed', () => {
+      expect(build(analysis, { requestLineMarkers: true })).not.toContain('have already been checked');
+    });
+  });
+
   describe('engine lines in SAN', () => {
     const analysis = {
       evaluation_before: 0.3,
