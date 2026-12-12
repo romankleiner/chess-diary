@@ -67,6 +67,7 @@ function errorHint(status: number, detail: string): string {
  */
 export async function callGatewayChat(request: GatewayChatRequest): Promise<ChatResult> {
   const { model, maxTokens, messages, credential, timeoutMs, logLabel, effort, fetchFn = fetch } = request;
+  const startedAt = Date.now();
   try {
     const response = await fetchFn(CHAT_URL, {
       method: 'POST',
@@ -79,6 +80,11 @@ export async function callGatewayChat(request: GatewayChatRequest): Promise<Chat
         max_tokens: maxTokens,
         messages,
         ...(effort ? { reasoning: { effort } } : {}),
+        // Several companies host the same model, some three times faster than
+        // others. By default the gateway goes by uptime and how soon a reply
+        // starts; a reasoning model's time is nearly all writing, so ask for the
+        // host that writes fastest. (The others still stand in if it fails.)
+        providerOptions: { gateway: { sort: 'tps' } },
       }),
       signal: AbortSignal.timeout(timeoutMs),
     });
@@ -107,6 +113,13 @@ export async function callGatewayChat(request: GatewayChatRequest): Promise<Chat
       return { error: 'AI Gateway returned no answer', retryable: true };
     }
 
+    logModelSpeed(logLabel, model, {
+      host: hostOf(data, choice),
+      ms: Date.now() - startedAt,
+      tokens: data.usage?.completion_tokens,
+      thinking: data.usage?.completion_tokens_details?.reasoning_tokens,
+    });
+
     // Usually a string; some providers send a list of parts.
     const content: unknown = choice.message?.content;
     const text =
@@ -130,6 +143,39 @@ export async function callGatewayChat(request: GatewayChatRequest): Promise<Chat
       retryable: true,
     };
   }
+}
+
+/**
+ * Which company's servers answered, from the gateway's routing details. Its docs
+ * show them for the AI SDK but not where they sit in this API's replies, so the
+ * likely places are all tried.
+ */
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+function hostOf(data: any, choice: any): string | undefined {
+  for (const holder of [data, choice, choice?.message]) {
+    const routing = (holder?.provider_metadata ?? holder?.providerMetadata)?.gateway?.routing;
+    const host = routing?.finalProvider ?? routing?.resolvedProvider;
+    if (typeof host === 'string') return host;
+  }
+  return undefined;
+}
+
+/**
+ * One log line per model call saying where its time went: how much the model
+ * wrote, how much of that was thinking, and how fast. A slow review is either a
+ * lot of thinking or a slow host, and this tells which.
+ */
+export function logModelSpeed(
+  logLabel: string,
+  model: string,
+  { host, ms, tokens, thinking }: { host?: string; ms: number; tokens?: number; thinking?: number },
+): void {
+  const seconds = ms / 1000;
+  const wrote =
+    typeof tokens === 'number'
+      ? `${tokens} tokens (${thinking ?? 'unknown'} thinking), ${Math.round(tokens / Math.max(seconds, 0.001))} tokens/s`
+      : 'tokens not reported';
+  console.log(`[AI-ANALYSIS] ${logLabel} speed: ${model} on ${host ?? 'unknown host'}, ${seconds.toFixed(1)}s, ${wrote}`);
 }
 
 /** Whether a fetch failed because its AbortSignal.timeout ran out. */

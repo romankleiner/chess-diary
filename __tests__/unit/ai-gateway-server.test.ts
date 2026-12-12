@@ -11,6 +11,7 @@ beforeEach(() => {
   }
   vi.spyOn(console, 'error').mockImplementation(() => {});
   vi.spyOn(console, 'warn').mockImplementation(() => {});
+  vi.spyOn(console, 'log').mockImplementation(() => {});
 });
 afterEach(() => {
   vi.restoreAllMocks();
@@ -89,6 +90,7 @@ describe('callGatewayChat — the request', () => {
       model: 'google/gemini-4-neon',
       max_tokens: 7200,
       messages: [{ role: 'user', content: 'Analyse this.' }],
+      providerOptions: { gateway: { sort: 'tps' } }, // the host that writes fastest
     });
     expect(init?.signal).toBeInstanceOf(AbortSignal);
   });
@@ -107,6 +109,36 @@ describe('callGatewayChat — the request', () => {
 
   it('reads the model list from the same gateway', () => {
     expect(GATEWAY_MODELS_URL).toBe('https://ai-gateway.vercel.sh/v1/models');
+  });
+});
+
+describe('callGatewayChat — the speed log', () => {
+  const usage = { completion_tokens: 4_100, completion_tokens_details: { reasoning_tokens: 3_500 } };
+  const routing = { gateway: { routing: { resolvedProvider: 'novita', finalProvider: 'azure' } } };
+  const logged = () => vi.mocked(console.log).mock.calls.map(([line]) => String(line)).filter(line => line.includes('speed:'));
+  /** A clock that moves on 20 s during the call */
+  const twentySeconds = () => {
+    let now = 1_000_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => { const at = now; now += 20_000; return at; });
+  };
+
+  it.each([
+    ['on the reply', { provider_metadata: routing }, {}],
+    ['on the message', {}, { provider_metadata: routing }],
+    ['in the AI SDK’s spelling', { providerMetadata: routing }, {}],
+  ])('says who answered, how much was thinking, and how fast, with the host %s', async (_where, onReply, onMessage) => {
+    twentySeconds();
+    const { fetchFn } = fakeFetch(ok({ ...onReply, usage, choices: [{ message: { content: 'Hi', ...onMessage } }] }));
+    await callGatewayChat(request(fetchFn));
+    expect(logged()).toEqual([
+      '[AI-ANALYSIS] entry 7 speed: google/gemini-4-neon on azure, 20.0s, 4100 tokens (3500 thinking), 205 tokens/s',
+    ]);
+  });
+
+  it('copes with a reply that says none of it', async () => {
+    const { fetchFn } = fakeFetch(ok({ choices: [{ message: { content: 'Hi' } }] }));
+    expect(await callGatewayChat(request(fetchFn))).toEqual({ text: 'Hi', truncated: false });
+    expect(logged()[0]).toMatch(/on unknown host, .*tokens not reported/);
   });
 });
 

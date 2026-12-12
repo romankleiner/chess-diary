@@ -16,7 +16,7 @@ vi.stubGlobal('fetch', fetchMock);
 
 import { GET, POST } from '@/app/api/games/analyze-thinking/route';
 import { runThinkingAnalysis } from '@/lib/thinking-analysis-client';
-import { resetModelCatalogCache } from '@/lib/model-catalog-server';
+import { getGatewayCatalog, resetModelCatalogCache } from '@/lib/model-catalog-server';
 import { getGame, getGamesJournal, getAnalysis, getSetting, saveAiReview } from '@/lib/db';
 
 const mockGetGame = vi.mocked(getGame);
@@ -524,6 +524,7 @@ describe('POST /api/games/analyze-thinking — grounding and line verification',
 
     it('adds 6000 tokens for models that think by default', async () => {
       expect(await maxTokensFor('claude-sonnet-5')).toBe(7200);
+      expect(await maxTokensFor('claude-opus-5-5')).toBe(7200);
       expect(await maxTokensFor('claude-fable-5')).toBe(7200);
       expect(await maxTokensFor('claude-mythos-5')).toBe(7200);
     });
@@ -1146,11 +1147,16 @@ describe('POST /api/games/analyze-thinking — models through AI Gateway', () =>
     body: JSON.parse(fetchMock.mock.calls[i][1].body),
   });
 
-  beforeEach(() => {
+  beforeEach(async () => {
     for (const key of ENV_KEYS) {
       savedEnv[key] = process.env[key];
       delete process.env[key];
     }
+    // Have the gateway's model list cached already, so that only chat calls are counted below
+    resetModelCatalogCache();
+    fetchMock.mockResolvedValueOnce({ ok: true, status: 200, json: async () => ({ data: [{ id: GEMINI, owned_by: 'google', type: 'language' }] }) });
+    await getGatewayCatalog();
+    fetchMock.mockReset();
     mockGetGame.mockResolvedValue({ ...gameA });
     mockGetJournal.mockResolvedValue([{ ...thoughtEntry }]);
     mockGetAnalysis.mockResolvedValue({ ...analysisA });
@@ -1161,6 +1167,7 @@ describe('POST /api/games/analyze-thinking — models through AI Gateway', () =>
       if (savedEnv[key] === undefined) delete process.env[key];
       else process.env[key] = savedEnv[key];
     }
+    resetModelCatalogCache();
   });
 
   it('sends the request to the gateway with the credential, and saves the answer under the model id', async () => {
@@ -1189,7 +1196,7 @@ describe('POST /api/games/analyze-thinking — models through AI Gateway', () =>
     process.env.AI_GATEWAY_API_KEY = 'gw-key';
     fetchMock.mockResolvedValue(chatReply('Fine.'));
     await run();
-    expect(call().body.max_tokens).toBe(7200); // 1200 (detailed) + 6000
+    expect(call().body.max_tokens).toBe(17200); // 1200 (detailed) + 16000
   });
 
   it('uses the token Vercel adds to the request when there is no key', async () => {
@@ -1250,7 +1257,7 @@ describe('POST /api/games/analyze-thinking — models through AI Gateway', () =>
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(call(1).url).toBe('https://ai-gateway.vercel.sh/v1/chat/completions');
     expect(call(1).body.messages.map((m: { role: string }) => m.role)).toEqual(['user', 'assistant', 'user']);
-    expect(call(1).body.max_tokens).toBe(7200);
+    expect(call(1).body.max_tokens).toBe(17200);
     expect(mockSaveEntry.mock.calls[0][0].aiReview.content).toBe('Try Nxe5 to win a pawn.');
   });
 
@@ -1284,7 +1291,7 @@ describe('POST /api/games/analyze-thinking — reasoning effort', () => {
   const MODELS_URL = 'https://ai-gateway.vercel.sh/v1/models';
   const ANTHROPIC_URL = 'https://api.anthropic.com/v1/messages';
 
-  const gatewayEntry = (id: string, efforts?: string[]) => ({
+  const gatewayEntry = (id: string, efforts?: string[], maxTokens = 384_000) => ({
     id,
     owned_by: id.split('/')[0],
     name: id,
@@ -1292,6 +1299,7 @@ describe('POST /api/games/analyze-thinking — reasoning effort', () => {
     released: 1_790_000_000,
     modalities: { output: ['text'] },
     pricing: { input: '0.000001', output: '0.000002' },
+    max_tokens: maxTokens,
     ...(efforts ? { reasoning_options: [{ type: 'effort', values: efforts }] } : {}),
   });
   const GATEWAY_LIST = {
@@ -1299,6 +1307,7 @@ describe('POST /api/games/analyze-thinking — reasoning effort', () => {
       gatewayEntry('minimax/minimax-m4', ['low', 'medium', 'high', 'xhigh', 'max']),
       gatewayEntry('moonshotai/kimi-k3.1-pro', ['low', 'high', 'max']),
       gatewayEntry('mistral/ministral-14b'),
+      gatewayEntry('deepseek/deepseek-v3.2', ['low', 'medium', 'high'], 8_000),
     ],
   };
 
@@ -1363,12 +1372,11 @@ describe('POST /api/games/analyze-thinking — reasoning effort', () => {
     expect(body.entryStatus).toBe('analyzed');
   });
 
-  it('leaves the effort to the model when none is chosen, without looking anything up', async () => {
+  it('leaves the effort to the model when none is chosen', async () => {
     useSettings('minimax/minimax-m4', '');
     serve();
     await run();
     expect(sent(CHAT_URL)).not.toHaveProperty('reasoning');
-    expect(fetchMock.mock.calls.some(([u]) => u === MODELS_URL)).toBe(false);
   });
 
   it('sends a gateway model the chosen level when it has it', async () => {
@@ -1435,14 +1443,43 @@ describe('POST /api/games/analyze-thinking — reasoning effort', () => {
       useSettings('moonshotai/kimi-k3.1-pro', 'medium'); // Kimi has no medium: sent low
       serve();
       await run();
-      expect(sent(CHAT_URL).max_tokens).toBe(1200 + 4000);
+      expect(sent(CHAT_URL).reasoning).toEqual({ effort: 'low' });
+      expect(sent(CHAT_URL).max_tokens).toBe(1200 + 16000);
     });
 
-    it('gives the middle amount to a model that is sent no effort', async () => {
+    it.each([
+      ['low', 1200 + 16000],
+      ['medium', 1200 + 16000],
+      ['high', 1200 + 32000],
+      ['', 1200 + 16000],
+    ])('gives other vendors’ models, which think for longer, far more at effort "%s": %i tokens', async (effort, budget) => {
+      useSettings('minimax/minimax-m4', effort);
+      serve();
+      await run();
+      expect(sent(CHAT_URL).max_tokens).toBe(budget);
+    });
+
+    it('never asks for more than the model can write, and doesn’t ask again when there is no more room to give', async () => {
+      useSettings('deepseek/deepseek-v3.2', 'high');
+      fetchMock.mockImplementation(async (url: unknown) => ({
+        ok: true,
+        status: 200,
+        text: async () => '',
+        json: async () => (url === MODELS_URL ? GATEWAY_LIST : { choices: [{ message: { content: '' }, finish_reason: 'length' }] }),
+      }));
+      const body = await (await run()).json();
+
+      const budgets = fetchMock.mock.calls.filter(([u]) => u === CHAT_URL).map(([, init]) => JSON.parse(init.body).max_tokens);
+      expect(budgets).toEqual([8000]);
+      expect(body).toMatchObject({ entryStatus: 'failed', retryable: false });
+      expect(body.error).toMatch(/whole budget of 8000 tokens/);
+    });
+
+    it('gives the usual amount to a model that is sent no effort', async () => {
       useSettings('mistral/ministral-14b', 'high'); // no effort levels
       serve();
       await run();
-      expect(sent(CHAT_URL).max_tokens).toBe(1200 + 6000);
+      expect(sent(CHAT_URL).max_tokens).toBe(1200 + 16000);
     });
 
     it('gives a model that does not think by default no extra room, until a reply is cut off', async () => {

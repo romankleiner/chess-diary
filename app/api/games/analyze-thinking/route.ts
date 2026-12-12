@@ -11,6 +11,7 @@ import {
   callGatewayChat,
   gatewayCredential,
   isTimeout,
+  logModelSpeed,
   timeoutResult,
   type ChatMessage,
   type ChatResult,
@@ -36,7 +37,7 @@ const DEADLINE_MS = 290_000;
 const MIN_CALL_BUDGET_MS = 5_000;   // never start a call with less than this
 const MIN_RETRY_BUDGET_MS = 10_000; // skip the verification retry if less is left
 
-// Sonnet 5, Fable 5 and Mythos 5 think adaptively by default (Fable/Mythos can't
+// Opus 5, Sonnet 5, Fable 5 and Mythos 5 think adaptively by default (Fable/Mythos can't
 // turn it off) and thinking tokens count against max_tokens, so a small
 // verbosity-based limit can be eaten entirely by thinking and leave a truncated
 // or empty answer. Give those models headroom on top of the verbosity limit.
@@ -53,14 +54,21 @@ const MIN_RETRY_BUDGET_MS = 10_000; // skip the verification retry if less is le
 // mapping to the levels it accepts): more effort, more thinking. With no effort
 // sent the model thinks at its own default, which gets the middle amount.
 // It is only a ceiling: tokens are billed as used, not as allowed.
+//
+// Other vendors' models get much more. Claude thinks for one or two thousand
+// tokens on a typical entry; DeepSeek seems to need several times that even at low
+// effort (see the speed log, logModelSpeed), and a reply that runs out has to be thrown away and asked again,
+// which costs more time and tokens than a higher ceiling ever does.
 const THINKING_HEADROOM_TOKENS = 6000;
-function thinkingHeadroom(effort: string | null): number {
+function thinkingHeadroom(effort: string | null, gateway: boolean): number {
+  const high = effort === 'high' || effort === 'xhigh' || effort === 'max';
+  if (gateway) return high ? 32000 : 16000;
   if (effort === 'minimal' || effort === 'low') return 4000;
-  if (effort === 'high' || effort === 'xhigh' || effort === 'max') return 12000;
+  if (high) return 12000;
   return THINKING_HEADROOM_TOKENS; // medium, or the model's default
 }
 function usesThinkingByDefault(model: string): boolean {
-  return isGatewayModel(model) || /^claude-(sonnet-5|fable-5|mythos-5)/.test(model);
+  return isGatewayModel(model) || /^claude-(opus-5|sonnet-5|fable-5|mythos-5)/.test(model);
 }
 
 const NO_GATEWAY_CREDENTIAL =
@@ -82,6 +90,7 @@ async function callClaude(
   timeoutMs: number,
   effort: string | null = null
 ): Promise<ChatResult> {
+  const startedAt = Date.now();
   try {
     const response = await fetch('https://api.anthropic.com/v1/messages', {
       method: 'POST',
@@ -119,6 +128,12 @@ async function callClaude(
     }
 
     const data = await response.json();
+    logModelSpeed(`entry ${entryId}`, model, {
+      host: 'anthropic',
+      ms: Date.now() - startedAt,
+      tokens: data.usage?.output_tokens,
+      thinking: data.usage?.output_tokens_details?.thinking_tokens,
+    });
     const blocks: { type?: string; text?: unknown }[] = Array.isArray(data.content) ? data.content : [];
     const truncated = data.stop_reason === 'max_tokens';
     if (truncated) {
@@ -433,19 +448,21 @@ export async function POST(request: NextRequest) {
     let failure: { error: string; retryable: boolean } | null = null;
     let aiReview: AiReview | null = null;
 
+    // Claude goes straight to Anthropic; any other vendor's model through AI Gateway.
+    const gatewayKey = isGatewayModel(modelVal) ? gatewayCredential(request.headers) : null;
+
     // Reasoning effort: the chosen level, or the nearest one this model accepts;
     // null leaves the model at its default. Gateway models differ in the levels
-    // they accept, so their entry in the (cached) gateway list is looked up.
+    // they accept and the longest reply they give, so their entry in the (cached)
+    // gateway list is looked up.
     const requestedEffort = isEffortLevel(effortSetting) ? effortSetting : null;
-    const gatewayModels =
-      requestedEffort && isGatewayModel(modelVal) ? (await getGatewayCatalog()).models : [];
+    const gatewayModels = gatewayKey ? (await getGatewayCatalog()).models : [];
     const effort = effortToSend(modelVal, requestedEffort, gatewayModels);
+    const maxReply = gatewayModels.find(m => m.id === modelVal)?.maxOutputTokens ?? Infinity;
     if (requestedEffort) {
       console.log(`[AI-ANALYSIS] Effort: ${requestedEffort} requested, ${effort ?? "model's default"} sent`);
     }
 
-    // Claude goes straight to Anthropic; any other vendor's model through AI Gateway.
-    const gatewayKey = isGatewayModel(modelVal) ? gatewayCredential(request.headers) : null;
     const ask = async (budget: number, messages: ChatMessage[], timeoutMs: number): Promise<ChatResult> => {
       if (!isGatewayModel(modelVal)) return callClaude(modelVal, budget, messages, entry.id, timeoutMs, effort);
       if (!gatewayKey) return { error: NO_GATEWAY_CREDENTIAL, retryable: false };
@@ -476,15 +493,15 @@ export async function POST(request: NextRequest) {
     try {
       // Models known to think by default get headroom up front (thinking tokens
       // count against max_tokens).
-      const headroom = thinkingHeadroom(effort);
-      let tokenBudget = maxTokens + (usesThinkingByDefault(modelVal) ? headroom : 0);
+      const headroom = thinkingHeadroom(effort, isGatewayModel(modelVal));
+      let tokenBudget = Math.min(maxReply, maxTokens + (usesThinkingByDefault(modelVal) ? headroom : 0));
 
       let first = await timedAsk(tokenBudget, [{ role: 'user', content: prompt }], Math.max(MIN_CALL_BUDGET_MS, timeLeft()));
 
       // A reply cut off at the limit from a model we did not expect to need
       // headroom (a newer model that thinks by default): ask again, once, with
       // room to think. If that fails or there is no time, keep what we have.
-      const headroomBudget = maxTokens + headroom;
+      const headroomBudget = Math.min(maxReply, maxTokens + headroom);
       if ('text' in first && first.truncated && tokenBudget < headroomBudget && timeLeft() >= MIN_RETRY_BUDGET_MS) {
         console.warn(`[AI-ANALYSIS] Entry ${entry.id}: cut off at ${tokenBudget} tokens — retrying with ${headroomBudget}`);
         const bigger = await timedAsk(headroomBudget, [{ role: 'user', content: prompt }], timeLeft());
@@ -496,9 +513,10 @@ export async function POST(request: NextRequest) {
 
       // Cut off with no answer at all: the model spent the whole budget thinking
       // (reasoning tokens count against it). Ask once more with twice the room,
-      // if there is time. An empty answer is never saved as a review.
-      if ('text' in first && !first.text.trim() && first.truncated && timeLeft() >= MIN_RETRY_BUDGET_MS) {
-        const doubled = tokenBudget * 2;
+      // if there is time and the model can write that much. An empty answer is
+      // never saved as a review.
+      const doubled = Math.min(maxReply, tokenBudget * 2);
+      if ('text' in first && !first.text.trim() && first.truncated && doubled > tokenBudget && timeLeft() >= MIN_RETRY_BUDGET_MS) {
         console.warn(`[AI-ANALYSIS] Entry ${entry.id}: no answer within ${tokenBudget} tokens — retrying with ${doubled}`);
         first = await timedAsk(doubled, [{ role: 'user', content: prompt }], timeLeft());
         tokenBudget = doubled;

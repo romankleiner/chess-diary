@@ -35,6 +35,8 @@ export interface ModelInfo {
   price?: { input: number; output: number };
   /** Gateway models only: the reasoning effort levels it accepts ("low", "high", …), if any. */
   efforts?: string[];
+  /** Gateway models only: the most tokens it will write in one reply, thinking included. */
+  maxOutputTokens?: number;
 }
 
 /**
@@ -207,6 +209,7 @@ export function parseGatewayModelList(payload: unknown): ModelInfo[] {
       modalities?: { output?: unknown };
       pricing?: { input?: unknown; output?: unknown };
       reasoning_options?: unknown;
+      max_tokens?: unknown;
     } | null;
     const id = record?.id;
     if (typeof id !== 'string' || !isGatewayModel(id) || seen.has(id)) continue;
@@ -226,6 +229,7 @@ export function parseGatewayModelList(payload: unknown): ModelInfo[] {
     const input = perMillionTokens(record?.pricing?.input);
     const outputPrice = perMillionTokens(record?.pricing?.output);
     const efforts = effortValues(record?.reasoning_options);
+    const maxOutput = record?.max_tokens;
     models.push({
       id,
       displayName: typeof record?.name === 'string' && record.name.trim() ? record.name.trim() : rest.join('/'),
@@ -234,6 +238,7 @@ export function parseGatewayModelList(payload: unknown): ModelInfo[] {
       vendor,
       ...(input !== null && outputPrice !== null ? { price: { input, output: outputPrice } } : {}),
       ...(efforts.length ? { efforts } : {}),
+      ...(typeof maxOutput === 'number' && maxOutput > 0 ? { maxOutputTokens: maxOutput } : {}),
     });
   }
   return models;

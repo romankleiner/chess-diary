@@ -498,6 +498,13 @@ describe('parseGatewayModelList — effort levels', () => {
     expect(m.efforts).toEqual(['low', 'medium', 'high', 'xhigh', 'max']);
   });
 
+  it('keeps the longest reply a model gives, when the list says', () => {
+    const parsed = parseGatewayModelList({
+      data: [gw('mistral/a', { max_tokens: 8000 }), gw('mistral/b', { max_tokens: 0 }), gw('mistral/c', { max_tokens: 'lots' })],
+    });
+    expect(parsed.map(m => m.maxOutputTokens)).toEqual([8000, undefined, undefined]);
+  });
+
   it('leaves them out for a model without an effort control, or with malformed options', () => {
     const parsed = parseGatewayModelList({
       data: [
