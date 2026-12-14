@@ -1,13 +1,13 @@
 import { NextResponse } from 'next/server';
-import { getJournal } from '@/lib/db';
+import { getAllGamesJournal } from '@/lib/db';
 
 // Lightweight projection for callers that only need to know which games have
 // entries / summaries / AI reviews (e.g. the games list page). The full journal payload
 // carries inline base64 images and can be multi-MB — big enough to time out
-// on slow networks.
+// on slow networks. It is not read here either: the image-free copies will do.
 export async function GET() {
   try {
-    const entries = await getJournal();
+    const entries = await getAllGamesJournal();
     const projected = entries
       .filter((e: any) => e.gameId)
       .map((e: any) => ({

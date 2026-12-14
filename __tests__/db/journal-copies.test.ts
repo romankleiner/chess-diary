@@ -52,7 +52,7 @@ vi.mock('ioredis', () => {
 process.env.REDIS_URL = 'redis://test';
 
 import {
-  JOURNAL_COPIES_REBUILD_SECONDS, deleteJournalEntry, getGamesJournal, getJournal, getJournalEntry, saveAiReview, saveJournal,
+  JOURNAL_COPIES_REBUILD_SECONDS, deleteJournalEntry, getAllGamesJournal, getGamesJournal, getJournal, getJournalEntry, saveAiReview, saveJournal,
   saveJournalEntry,
 } from '@/lib/db';
 import { IMAGE_FIELDS, entryGameId, withoutImages } from '@/lib/journal-copies';
@@ -222,6 +222,30 @@ describe('getGamesJournal', () => {
     expect(readWholeJournal()).toBe(false);
     // just the two counts and the one game's copies per read
     expect(calls.filter(c => c.name === 'hgetall').map(c => c.key)).toEqual([copiesOf('111'), copiesOf('111'), copiesOf('222')]);
+  });
+});
+
+describe('getAllGamesJournal', () => {
+  it('gives every game’s entries without images or reading the whole journal, and none that have no game', async () => {
+    await saveJournalEntry(entry(1, '111'), UID);
+    await saveJournalEntry(entry(2, '222'), UID);
+    await saveJournalEntry(entry(3, null), UID);
+    await saveJournalEntry(entry(4, '111'), 'bob');
+    calls.length = 0;
+
+    const entries = await getAllGamesJournal(UID);
+    expect(entries.map(e => e.id).sort()).toEqual([1, 2]);
+    for (const e of entries) for (const field of IMAGE_FIELDS) expect(e).not.toHaveProperty(field);
+    expect(readWholeJournal()).toBe(false);
+  });
+
+  it('includes entries written before there were copies', async () => {
+    store.hashes.set(JOURNAL, new Map([['1', JSON.stringify(entry(1, '111'))]]));
+    expect((await getAllGamesJournal(UID)).map(e => e.id)).toEqual([1]);
+  });
+
+  it('gives nothing for an empty journal', async () => {
+    expect(await getAllGamesJournal(UID)).toEqual([]);
   });
 });
 

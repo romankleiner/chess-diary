@@ -285,6 +285,14 @@ export async function getGamesJournal(gameIds: string[], userId?: string): Promi
   return entries;
 }
 
+/** Every entry that belongs to a game, without its images: for lists that cover all games. */
+export async function getAllGamesJournal(userId?: string): Promise<Omit<JournalEntry, 'image'>[]> {
+  const uid = userId || await getUserId();
+  const client = getRedisClient();
+  await ensureJournalCopies(client, uid); // before asking which games have copies
+  return getGamesJournal([...await filedGames(client, uid)], uid);
+}
+
 // ============================================================
 // Analyses — Redis Hash: chess-diary:{uid}:analyses
 //   field = gameId, value = JSON analysis object
