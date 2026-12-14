@@ -293,7 +293,7 @@ The journal keeps pasted screenshots inline as data URLs, and they are 98% of it
 - **So does the game page** (`GET /api/games/[id]`). It used to download every game and the whole journal, and pick out one game's entries in the browser.
 - **So does the list of which games have entries** (`GET /api/journal/summary`, for the Games and Journal pages), through `getAllGamesJournal`: every game's copies, 1.9 MB rather than 89. Saving a post-game summary reads the one game's, to check it has none yet.
 - **The journal page reads only the entries on screen**, in full, since it shows the images: 0.1 MB for the usual seven days rather than 89. A game's are found by its copies (`getGameJournal`), a range of days by `journal-dates` (`getJournalByDate`), which every write keeps in step. The journal itself says which entries there are, so one whose date isn't noted is never missed: it is read to find out, and the date noted for next time. The first visit after this change does that for every entry, so it is as slow as before, once.
-- **Unchanged:** the Word export still reads the whole journal, images included. So does a journal view that covers every day.
+- **So does the Word export,** for its range of dates. Only a view or an export that covers every day still reads the whole journal, images included.
 
 ### `lib/access-log.ts`, `lib/blog-visits-server.ts`, `components/BlogVisits.tsx` — Who read the blog
 Every view of the directory (from `app/blog/page.tsx`) and of a game (from the blog-post route, which each blog page calls once) is logged for its author, and shown on the `/visitors` page.
@@ -439,7 +439,7 @@ Requires engine analysis to be completed first. Sends the player's recorded thou
 - A timeout is never retried. That covers the model call running out of time (`timeoutResult`, `retryable: false`), Vercel's 504 at its limit, and the browser's own wait. A model that needed longer than the whole time allowed will need it again, and each try is billed. The entry is left without a comment, the run carries on, and the message suggests a lower reasoning effort or a faster model.
 
 ### Word Document Export (`/api/journal/export`)
-1. Load all journal entries and games for the requested date range
+1. Load the journal entries of the requested date range (`getJournalByDate`) and the games
 2. Group by date, sort chronologically
 3. For each entry, resolve the board image (cached base64 → Vercel Blob → chessvision.ai generation)
 4. Render using the `docx` library: date headings, game headers with timestamps, board diagrams, entry content, move metadata, AI reviews, post-game reviews, and post-game summary cards with coloured shading

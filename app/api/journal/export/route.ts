@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getJournal, getGames, getAnalysis, saveJournalEntry } from '@/lib/db';
+import { getJournalByDate, getGames, getAnalysis, saveJournalEntry } from '@/lib/db';
 import { refreshSummaryAccuracy } from '@/lib/summary-accuracy';
 import { getCachedBoardImage } from '@/lib/board-image-storage';
 import { shortModelName } from '@/lib/model-catalog';
@@ -22,14 +22,14 @@ export async function GET(request: NextRequest) {
       );
     }
 
+    // Only the range's entries: the whole journal, with its images, takes many seconds
     const [journalEntries, games] = await Promise.all([
-      getJournal(),
+      getJournalByDate(startDate, endDate),
       getGames(),
     ]);
 
-    // Get all entries within date range, sorted chronologically (oldest first)
-    const inRange = journalEntries
-      .filter(e => e.date >= startDate && e.date <= endDate)
+    // Sorted chronologically (oldest first)
+    const inRange = [...journalEntries]
       .sort((a, b) => {
         const dateCompare = a.date.localeCompare(b.date);
         if (dateCompare !== 0) return dateCompare;

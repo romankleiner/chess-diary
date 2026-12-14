@@ -20,7 +20,8 @@ import { NextRequest } from 'next/server';
 import { gameA, gameB, thoughtEntry, moveEntry, summaryEntry, TEST_USERNAME } from '../helpers/fixtures';
 
 vi.mock('@/lib/db', () => ({
-  getJournal:  vi.fn(),
+  getJournal:  vi.fn(), // only so tests can assert the route never calls it
+  getJournalByDate: vi.fn(),
   getGames:    vi.fn(),
   getAnalysis: vi.fn(),
   saveJournalEntry: vi.fn(),
@@ -35,14 +36,16 @@ const fetchMock = vi.fn();
 vi.stubGlobal('fetch', fetchMock);
 
 import { GET } from '@/app/api/journal/export/route';
-import { getJournal, getGames, getAnalysis, saveJournalEntry } from '@/lib/db';
+import { getJournal, getJournalByDate, getGames, getAnalysis, saveJournalEntry } from '@/lib/db';
+import { filterEntriesByDate } from '@/lib/timestamps';
 import { getCachedBoardImage } from '@/lib/board-image-storage';
 import JSZip from 'jszip';
 
 const mockBoardImage = vi.mocked(getCachedBoardImage);
 const STORED_BOARD = 'https://store.example/boards/abc-white.png';
 
-const mockGetJournal  = vi.mocked(getJournal);
+// What is in the journal; getJournalByDate gives the part of it asked for
+const mockGetJournal  = vi.fn<() => Promise<unknown[]>>();
 const mockGetGames    = vi.mocked(getGames);
 const mockGetAnalysis = vi.mocked(getAnalysis);
 const mockSaveEntry   = vi.mocked(saveJournalEntry);
@@ -99,6 +102,7 @@ beforeEach(() => {
   mockBoardImage.mockReset();
   mockBoardImage.mockResolvedValue(STORED_BOARD);
   mockGetJournal.mockResolvedValue([]);
+  vi.mocked(getJournalByDate).mockImplementation(async (from, to) => filterEntriesByDate(await mockGetJournal(), from, to));
   mockGetGames.mockResolvedValue({});
   mockGetAnalysis.mockResolvedValue(null);
   mockSaveEntry.mockResolvedValue(undefined);
@@ -133,6 +137,19 @@ describe('GET /api/journal/export — JSON format', () => {
     const res = await GET(makeReq({ startDate: '2026-03-11', endDate: '2026-03-20' }));
     const { entries } = await res.json();
     expect(entries).toHaveLength(0);
+  });
+
+  it('reads only the dates asked for, never the whole journal', async () => {
+    await GET(makeReq({ startDate: '2026-03-10', endDate: '2026-03-12' }));
+    expect(getJournalByDate).toHaveBeenCalledWith('2026-03-10', '2026-03-12');
+    expect(getJournal).not.toHaveBeenCalled();
+  });
+
+  it('gives entries oldest first, whatever order they were read in', async () => {
+    const at = (id: number, date: string, time: string) => ({ ...thoughtEntry, id, date, timestamp: `${date}T${time}:00.000Z` });
+    mockGetJournal.mockResolvedValue([at(3, '2026-03-11', '08:00'), at(2, '2026-03-10', '12:00'), at(1, '2026-03-10', '09:00')]);
+    const { entries } = await (await GET(makeReq({ startDate: '2026-03-10', endDate: '2026-03-11' }))).json();
+    expect(entries.map((e: { id: number }) => e.id)).toEqual([1, 2, 3]);
   });
 
   it('attaches game data to entries that have a gameId', async () => {
