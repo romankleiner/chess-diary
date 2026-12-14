@@ -5,6 +5,7 @@
  * BlogPostModal (in-app modal) and /blog/[gameId] (public page).
  */
 
+import { QUALITY_BADGE, QUALITY_NAME } from '@/lib/move-quality-style';
 import React, { useRef, useState, useMemo, useEffect, useCallback, useId } from 'react';
 import dynamic from 'next/dynamic';
 import Image from 'next/image';
@@ -82,21 +83,6 @@ const QUALITY_TEXT: Record<string, string> = {
   inaccuracy: 'text-yellow-700 dark:text-yellow-400',
   mistake:    'text-orange-700 dark:text-orange-400',
   blunder:    'text-red-700 dark:text-red-400',
-};
-
-const QUALITY_NAME: Record<MoveQualityKey, string> = {
-  book: 'Book', excellent: 'Excellent', good: 'Good', inaccuracy: 'Inaccuracy', mistake: 'Mistake', blunder: 'Blunder',
-};
-
-// Same colours as the legend on the analysis page: the engine review's badges, and
-// the move list once the reader is past a move.
-const QUALITY_BADGE: Record<MoveQualityKey, string> = {
-  book:       'bg-purple-100 text-purple-800 dark:bg-purple-900 dark:text-purple-200',
-  excellent:  'bg-green-100 text-green-800 dark:bg-green-900 dark:text-green-200',
-  good:       'bg-blue-100 text-blue-800 dark:bg-blue-900 dark:text-blue-200',
-  inaccuracy: 'bg-yellow-100 text-yellow-800 dark:bg-yellow-900 dark:text-yellow-200',
-  mistake:    'bg-orange-100 text-orange-800 dark:bg-orange-900 dark:text-orange-200',
-  blunder:    'bg-red-100 text-red-800 dark:bg-red-900 dark:text-red-200',
 };
 
 // Stored evaluations carry a forced mate as ±100, which reads better as "+Mate".

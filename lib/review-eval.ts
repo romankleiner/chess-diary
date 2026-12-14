@@ -16,7 +16,7 @@
  */
 import { Chess } from 'chess.js';
 import type { Move } from 'chess.js';
-import { normalizeMoveToken, tryMove } from './position-facts';
+import { normalizeMoveToken, tryMove, uciLineToSan } from './position-facts';
 
 export interface ReviewEval {
   evalBefore?: number;      // white-POV, pawn units
@@ -25,11 +25,20 @@ export interface ReviewEval {
   centipawnLoss?: number;
 }
 
+/** The move a review is about, as the engine saw it: shown while the review is being written. */
+export interface ReviewMove extends ReviewEval {
+  /** The move played, in SAN */
+  played: string;
+  /** The engine's choice in that position, in SAN; the same as `played` when they agree */
+  bestMove?: string;
+}
+
 interface StoredMove {
   moveNumber?: number;
   color?: string;
   move?: string;
   evaluation?: number;
+  bestMove?: string;
   centipawnLoss?: number;
   moveQuality?: string;
 }
@@ -114,8 +123,8 @@ function findPly(history: Move[], entry: ReviewEntry): number | null {
 const analysisAt = (moves: StoredMove[], history: Move[], ply: number): StoredMove | undefined =>
   moves.find(m => m.moveNumber === Math.floor(ply / 2) + 1 && (!m.color || m.color === (history[ply].color === 'w' ? 'white' : 'black')));
 
-/** The eval of the move a review is about, or null if it can't be found with confidence. */
-export function resolveReviewEval(game: PreparedGame, entry: ReviewEntry): ReviewEval | null {
+/** The move a review is about, with its eval, or null if it can't be found with confidence. */
+export function resolveReviewMove(game: PreparedGame, entry: ReviewEntry): ReviewMove | null {
   const { history, moves } = game;
   const ply = findPly(history, entry);
   if (ply === null) return null;
@@ -127,11 +136,21 @@ export function resolveReviewEval(game: PreparedGame, entry: ReviewEntry): Revie
 
   const before = ply === 0 ? undefined : analysisAt(moves, history, ply - 1);
   return {
+    played: history[ply].san,
+    bestMove: uciLineToSan(history[ply].before, hit.bestMove).sans[0],
     evalBefore: ply === 0 ? 0 : typeof before?.evaluation === 'number' ? before.evaluation : undefined,
     evalAfter: hit.evaluation,
     moveQuality: typeof hit.moveQuality === 'string' ? hit.moveQuality : undefined,
     centipawnLoss: typeof hit.centipawnLoss === 'number' ? hit.centipawnLoss : undefined,
   };
+}
+
+/** Just the eval, which is what is kept with a review. */
+export function resolveReviewEval(game: PreparedGame, entry: ReviewEntry): ReviewEval | null {
+  const move = resolveReviewMove(game, entry);
+  if (!move) return null;
+  const { evalBefore, evalAfter, moveQuality, centipawnLoss } = move;
+  return { evalBefore, evalAfter, moveQuality, centipawnLoss };
 }
 
 /** A journal entry, as far as filling in review evals needs it. */

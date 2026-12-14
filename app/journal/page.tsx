@@ -9,6 +9,8 @@ import { PIECE_NOTATION_SETTING, pieceNotation, type PieceNotation } from '@/lib
 import { formatPawnsFine } from '@/lib/position-eval';
 import { gameFilterGroups } from '@/lib/game-filter-groups';
 import { shortModelName } from '@/lib/model-catalog';
+import { prepareGame, resolveReviewMove } from '@/lib/review-eval';
+import { ReviewMoveSummary, type ReviewMoveLookup } from '@/components/ReviewMoveSummary';
 
 // Helper function to get current time in local timezone as ISO string
 function getLocalTimestamp(): string {
@@ -91,9 +93,9 @@ export default function JournalPage() {
   const [savedViewRangeDays, setSavedViewRangeDays] = useState<number>(7);
   const [addingReviewToEntry, setAddingReviewToEntry] = useState<number | null>(null);
   const [reviewContent, setReviewContent] = useState('');
-  const [pendingReviewEval, setPendingReviewEval] = useState<{
-    evalBefore?: number; evalAfter?: number; moveQuality?: string; centipawnLoss?: number;
-  } | null>(null);
+  // The engine's view of the move being reviewed, and which entry it is for: an
+  // answer that comes after another entry's box was opened must not be used there
+  const [reviewMove, setReviewMove] = useState<{ entryId: number; lookup: ReviewMoveLookup } | null>(null);
   const [lastSaved, setLastSaved] = useState<Date | null>(null);
   const [showRestoreDraft, setShowRestoreDraft] = useState(false);
   const [showPostReviews, setShowPostReviews] = useState(true);
@@ -617,50 +619,29 @@ export default function JournalPage() {
     }, 100);
   };
 
-  const handleAddPostReview = async (entryId: number) => {
-    setAddingReviewToEntry(entryId);
-    setReviewContent('');
-    setPendingReviewEval(null);
+  /** Open the review box on an entry, and look up the engine's view of its move to show above it. */
+  const openPostReview = async (entry: JournalEntry) => {
+    setAddingReviewToEntry(entry.id);
+    setReviewContent(entry.postReview?.content || '');
+    setReviewMove({ entryId: entry.id, lookup: { status: 'loading' } });
 
-    // Try to look up the engine eval for this entry's move.
-    const entry = entries.find(e => e.id === entryId);
-    if (!entry?.gameId) return;
-
-    // Prefer the explicit moveNotation; fall back to the "My Move" field the user typed.
-    const notation = entry.moveNotation || entry.myMove;
-
-    // moveNumber may be null on entries created by the current UI — derive it from the
-    // FEN's full-move counter (part 6) when it is absent.
-    let moveNumber: number | null = entry.moveNumber ?? null;
-    if (!moveNumber && entry.fen) {
-      const fenParts = entry.fen.split(' ');
-      if (fenParts.length >= 6) moveNumber = parseInt(fenParts[5], 10) || null;
-    }
-
-    if (!notation || !moveNumber) return;
-
+    let lookup: ReviewMoveLookup;
     try {
       const res = await fetch(`/api/games/${entry.gameId}/analysis`);
-      if (!res.ok) return;
-      const { analysis } = await res.json();
-      const moves: any[] = analysis?.moves ?? [];
-
-      // Match both move number AND SAN to unambiguously identify the user's ply
-      // (both players share the same move number).
-      const idx = moves.findIndex(
-        (m: any) => m.moveNumber === moveNumber && m.move === notation
-      );
-      if (idx === -1) return;
-
-      const rawAfter  = moves[idx].evaluation;
-      const rawBefore = idx > 0 ? moves[idx - 1].evaluation : 0;
-      setPendingReviewEval({
-        evalBefore:    rawBefore,
-        evalAfter:     rawAfter,
-        moveQuality:   moves[idx].moveQuality,
-        centipawnLoss: moves[idx].centipawnLoss,
-      });
-    } catch { /* eval is optional — silently skip on error */ }
+      if (res.status === 404) {
+        lookup = { status: 'not-analysed' };
+      } else if (!res.ok) {
+        lookup = { status: 'failed' };
+      } else {
+        const { analysis } = await res.json();
+        const prepared = prepareGame(allGames.find(g => g.id === entry.gameId)?.pgn, analysis);
+        const move = prepared && resolveReviewMove(prepared, entry);
+        lookup = move ? { status: 'found', move } : { status: 'no-match' };
+      }
+    } catch {
+      lookup = { status: 'failed' }; // the review can be written without it
+    }
+    setReviewMove(current => (current?.entryId === entry.id ? { entryId: entry.id, lookup } : current));
   };
 
   const handleSavePostReview = async (entryId: number) => {
@@ -668,6 +649,11 @@ export default function JournalPage() {
       alert('Please enter review content');
       return;
     }
+
+    // Keep the engine's numbers with the review; an edit keeps those it had if they can't be found now
+    const lookup = reviewMove?.entryId === entryId ? reviewMove.lookup : null;
+    const { evalBefore, evalAfter, moveQuality, centipawnLoss } =
+      (lookup?.status === 'found' ? lookup.move : entries.find(e => e.id === entryId)?.postReview) ?? {};
 
     try {
       const response = await fetch(`/api/journal/${entryId}`, {
@@ -678,7 +664,7 @@ export default function JournalPage() {
             content: reviewContent,
             timestamp: getLocalTimestamp(),
             type: 'manual',
-            ...pendingReviewEval,
+            evalBefore, evalAfter, moveQuality, centipawnLoss,
           }
         }),
       });
@@ -695,7 +681,7 @@ export default function JournalPage() {
         
         setAddingReviewToEntry(null);
         setReviewContent('');
-        setPendingReviewEval(null);
+        setReviewMove(null);
       } else {
         alert('Failed to save post-review');
       }
@@ -703,11 +689,6 @@ export default function JournalPage() {
       console.error('Error saving post-review:', error);
       alert('Failed to save post-review');
     }
-  };
-
-  const handleEditPostReview = (entry: JournalEntry) => {
-    setAddingReviewToEntry(entry.id);
-    setReviewContent(entry.postReview?.content || '');
   };
 
   const handleDeletePostReview = async (entryId: number) => {
@@ -1681,7 +1662,7 @@ export default function JournalPage() {
                                   const isFinished = game?.result && game.result !== 'null' && !game.result.includes('progress');
                                   return isFinished && !entry.postReview && (
                                     <button
-                                      onClick={() => handleAddPostReview(entry.id)}
+                                      onClick={() => openPostReview(entry)}
                                       className="text-amber-600 hover:text-amber-700 text-xs px-2 py-1 rounded hover:bg-amber-50 dark:hover:bg-amber-900"
                                       title="Add post-game review"
                                     >
@@ -1912,8 +1893,9 @@ export default function JournalPage() {
                                 {addingReviewToEntry === entry.id ? (
                               <div className="mt-4 ml-8 bg-amber-50 dark:bg-amber-900/20 border-2 border-amber-200 dark:border-amber-700 rounded-lg p-4">
                                 <div className="font-bold text-amber-900 dark:text-amber-100 mb-2">
-                                  📝 ADD POST-GAME REVIEW
+                                  📝 {entry.postReview ? 'EDIT' : 'ADD'} POST-GAME REVIEW
                                 </div>
+                                {reviewMove?.entryId === entry.id && <ReviewMoveSummary lookup={reviewMove.lookup} />}
                                 <textarea
                                   value={reviewContent}
                                   onChange={(e) => setReviewContent(e.target.value)}
@@ -1933,7 +1915,7 @@ export default function JournalPage() {
                                     onClick={() => {
                                       setAddingReviewToEntry(null);
                                       setReviewContent('');
-                                      setPendingReviewEval(null);
+                                      setReviewMove(null);
                                     }}
                                     className="px-3 py-1 bg-gray-300 dark:bg-gray-600 rounded hover:bg-gray-400 dark:hover:bg-gray-500"
                                   >
@@ -1983,7 +1965,7 @@ export default function JournalPage() {
                                 {/* Actions */}
                                 <div className="mt-3 flex gap-2">
                                   <button
-                                    onClick={() => handleEditPostReview(entry)}
+                                    onClick={() => openPostReview(entry)}
                                     className="text-sm text-amber-600 hover:underline"
                                   >
                                     Edit Review

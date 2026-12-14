@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { Chess } from 'chess.js';
-import { addMissingReviewEvals, prepareGame, resolveReviewEval } from '@/lib/review-eval';
+import { addMissingReviewEvals, prepareGame, resolveReviewEval, resolveReviewMove } from '@/lib/review-eval';
 
 // ─── helpers ──────────────────────────────────────────────────────────────────
 
@@ -403,5 +403,36 @@ describe('addMissingReviewEvals', () => {
     ], loader());
 
     expect(out.map(e => (e as { postReview?: { evalAfter?: number } }).postReview?.evalAfter)).toEqual([1, 9, undefined, undefined, undefined, undefined]);
+  });
+});
+
+// ─── what is shown above the box a review is typed in ─────────────────────────
+
+describe('resolveReviewMove', () => {
+  it('gives the move played and the engine’s choice, both as players write them', () => {
+    const withBest = game(PGN, analysisFor(PGN, ply => (ply === 4 ? { bestMove: 'f1c4' } : {})));
+    expect(resolveReviewMove(withBest, { fen: fenBefore(PGN, 4) })).toEqual({
+      played: 'Bb5', bestMove: 'Bc4', evalBefore: 0.75, evalAfter: 1, moveQuality: 'good', centipawnLoss: 20,
+    });
+  });
+
+  it('gives the same text for both when the engine agrees', () => {
+    const agrees = game(PGN, analysisFor(PGN, ply => (ply === 8 ? { bestMove: 'e1g1' } : {})));
+    const found = resolveReviewMove(agrees, { fen: fenBefore(PGN, 8), myMove: '0-0' })!;
+    expect([found.played, found.bestMove]).toEqual(['O-O', 'O-O']);
+  });
+
+  it('leaves the best move out when there is none stored', () => {
+    expect(resolveReviewMove(game(), { fen: fenBefore(PGN, 4) })!.bestMove).toBeUndefined();
+  });
+
+  it('gives nothing for an entry that records a move that wasn’t played', () => {
+    expect(resolveReviewMove(game(), { fen: fenBefore(PGN, 4), myMove: 'Bc4' })).toBeNull();
+  });
+
+  it('adds neither move to what is kept with a review', () => {
+    const withBest = game(PGN, analysisFor(PGN, () => ({ bestMove: 'f1c4' })));
+    expect(Object.keys(resolveReviewEval(withBest, { fen: fenBefore(PGN, 4) })!).sort())
+      .toEqual(['centipawnLoss', 'evalAfter', 'evalBefore', 'moveQuality']);
   });
 });

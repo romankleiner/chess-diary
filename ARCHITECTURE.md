@@ -312,6 +312,8 @@ The journal shows the engine's eval beside a post-game review ("Added 61 days af
 - **Display.** `formatPawnsFine` shows two decimals but reads a mate-sized stored value (the analyses hold some ±100 and beyond) as `+Mate` instead of `+104.00`.
 - The Word export doesn't show a review's eval at all (only "Added … days after game").
 
+**While a review is being typed,** the same lookup (`resolveReviewMove`) runs in the browser and `components/ReviewMoveSummary.tsx` shows the result above the box: the move and its category in colour, the eval before and after, the centipawns lost and the engine's best move, or why there is nothing to show. The numbers are saved with the review; an edit that can't find them keeps the ones it had.
+
 ### `lib/game-dates.ts` — When a game started and ended
 A stored game has a single `date`: the day of its last move (from Chess.com's `end_time`), or for a game still being played just the day it was fetched. A daily game can run for weeks, so the blog calls out the start and end separately (`GameDates` in `components/blog-shared.tsx`). `resolveGameDates` takes the **start** from the PGN's `[Date]` tag (falling back to `[UTCDate]`), which Chess.com sets to the day the game began — checked against real daily games, where the stored end date also equals `[EndDate]`. Tags are read from the PGN text directly (`pgnTag`), so a PGN whose moves can't be parsed still yields them. The placeholder `????.??.??` and impossible dates count as unknown, a start after the end is dropped, and an unfinished game reports no end date (its stored date isn't one). The blog shows whichever of the two is known, and nothing when neither is.
 
