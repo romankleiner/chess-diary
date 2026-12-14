@@ -37,6 +37,7 @@ export default function GamePage() {
   const [game, setGame] = useState<Game | null>(null);
   const [entries, setEntries] = useState<JournalEntry[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState(false);
   const [notation, setNotation] = useState<PieceNotation>('figurines');
 
   useEffect(() => {
@@ -52,27 +53,21 @@ export default function GamePage() {
   }, []);
 
   const loadGameData = async () => {
+    setLoadError(false);
+    setLoading(true);
     try {
-      // Load game details
-      const gamesResponse = await fetch('/api/games');
-      const gamesData = await gamesResponse.json();
-      const foundGame = gamesData.games.find((g: Game) => g.id === gameId);
-      
-      if (foundGame) {
-        setGame(foundGame);
-
-        // Load all journal entries and filter by this game's ID
-        const journalResponse = await fetch('/api/journal');
-        const journalData = await journalResponse.json();
-        const gameEntries = (journalData.entries || [])
-          .filter((e: JournalEntry) => e.gameId === gameId)
-          .sort((a: JournalEntry, b: JournalEntry) =>
-            new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()
-          );
-        setEntries(gameEntries);
+      const response = await fetch(`/api/games/${encodeURIComponent(gameId)}`, { signal: AbortSignal.timeout(15000) });
+      if (response.status === 404) {
+        setGame(null);
+        return;
       }
+      if (!response.ok) throw new Error(`Server returned ${response.status}`);
+      const data = await response.json();
+      setGame(data.game);
+      setEntries(data.entries || []);
     } catch (error) {
       console.error('Error loading game:', error);
+      setLoadError(true);
     } finally {
       setLoading(false);
     }
@@ -80,6 +75,17 @@ export default function GamePage() {
 
   if (loading) {
     return <div className="text-center py-8">Loading game...</div>;
+  }
+
+  if (loadError) {
+    return (
+      <div className="text-center py-8">
+        <p className="text-red-600 mb-4">The game could not be loaded.</p>
+        <button onClick={loadGameData} className="text-blue-600 hover:underline">
+          Try again
+        </button>
+      </div>
+    );
   }
 
   if (!game) {

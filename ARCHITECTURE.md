@@ -82,6 +82,7 @@ Pages are React Client Components (`'use client'`) that call API routes via `fet
 | GET | `/api/games` | List all stored games |
 | POST | `/api/games/fetch` | Pull games from Chess.com API and store them |
 | POST | `/api/games/start` | Record the start of a new game |
+| GET | `/api/games/[id]` | One game and its journal entries without their images (`{ game, entries }`), for the game page |
 | POST | `/api/games/[id]/toggle-turn` | Toggle whose turn it is |
 | GET | `/api/games/[id]/analysis` | Get saved engine analysis for a game |
 | POST | `/api/games/[id]/analysis/progress` | Read/write in-progress analysis state |
@@ -288,6 +289,7 @@ The journal keeps pasted screenshots inline as data URLs, and they are 98% of it
 - **Kept in step by every write.** `saveJournalEntry`, `deleteJournalEntry` and `saveJournal` (which backup restore and the debug repairs also go through) update the journal and its copies in one `MULTI` transaction. `journal-games` records where each entry's copy is filed, so an entry moved to another game, or off its game, leaves nothing behind, and `saveJournal` can drop the copies of games no longer in the journal.
 - **Built once, mended if needed — at most once an hour.** Before reading, `ensureJournalCopies` compares the number of journal entries with the number filed (`HLEN` each: two cheap commands). If they differ — the first time after this change, or if the journal was ever changed some other way — the copies are rebuilt from the whole journal, but only by a reader who wins `SET … EX 3600 NX`: nothing a reader does can make the blog read the whole journal again and again. Readers meanwhile see the copies as they are (on the very first view after deploying, a second simultaneous reader may briefly see a game without its commentary). A rebuild that fails releases the claim, so the next reader tries again.
 - **The AI analysis reads them too.** It ran once per journal entry and read the whole journal each time (89 MB by December 2026: several seconds per move before the model was even asked). It now reads the one game's copies. Because what it holds is image-free, it saves only the review (`saveAiReview`, which sets it on the stored entry), never the entry it read, which would erase the images. A failed entry isn't written at all.
+- **So does the game page** (`GET /api/games/[id]`). It used to download every game and the whole journal, and pick out one game's entries in the browser.
 - **Unchanged:** the author's own journal page and the Word export still read the whole journal, images included, since they show them.
 
 ### `lib/access-log.ts`, `lib/blog-visits-server.ts`, `components/BlogVisits.tsx` — Who read the blog
