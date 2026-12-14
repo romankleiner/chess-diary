@@ -5,6 +5,7 @@ import { withCurrentAccuracy, withCurrentGrading } from './analysis-utils';
 import type { Game, JournalEntry } from '@/types';
 import { BLOG_VISITS_KEPT } from './access-log';
 import { entryGameId, withoutImages } from './journal-copies';
+import { filterEntriesByDate } from './timestamps';
 
 export interface DatabaseData {
   games: Record<string, any>;
@@ -128,11 +129,17 @@ export async function saveGames(games: Record<string, any>, userId?: string): Pr
 // blog reads one game's copies instead of the whole journal (lib/journal-copies.ts).
 // So does the AI analysis, once per entry; it saves with saveAiReview, which
 // keeps the stored images, never by writing back the copy it read.
+//
+//   chess-diary:{uid}:journal-dates             hash: entryId → its date, for every entry
+// The journal page does show the images, but only of the days or the game being
+// looked at: the ids of those entries are found in the dates or the copies, and
+// only they are read in full (getJournalByDate, getGameJournal).
 // ============================================================
 
 const journalKey = (uid: string) => `chess-diary:${uid}:journal`;
 const gameJournalKey = (uid: string, gameId: string) => `chess-diary:${uid}:journal-by-game:${gameId}`;
 const entryGamesKey = (uid: string) => `chess-diary:${uid}:journal-games`;
+const entryDatesKey = (uid: string) => `chess-diary:${uid}:journal-dates`;
 const copiesRebuiltKey = (uid: string) => `chess-diary:${uid}:journal-copies-rebuilt`;
 
 /** The copies are rebuilt from the whole journal at most this often, whatever happens. */
@@ -158,6 +165,7 @@ export async function saveJournalEntry(entry: any, userId?: string): Promise<voi
   if (previous && previous !== gameId) tx.hdel(gameJournalKey(uid, previous), id);
   if (gameId) tx.hset(gameJournalKey(uid, gameId), id, JSON.stringify(withoutImages(entry)));
   tx.hset(entryGamesKey(uid), id, gameId);
+  tx.hset(entryDatesKey(uid), id, String(entry.date ?? ''));
   await tx.exec();
 }
 
@@ -196,6 +204,7 @@ export async function deleteJournalEntry(entryId: number, userId?: string): Prom
   tx.hdel(journalKey(uid), id);
   if (previous) tx.hdel(gameJournalKey(uid, previous), id);
   tx.hdel(entryGamesKey(uid), id);
+  tx.hdel(entryDatesKey(uid), id);
   await tx.exec();
 }
 
@@ -232,8 +241,10 @@ export async function saveJournal(entries: any[], userId?: string): Promise<void
   const oldGameIds = await filedGames(client, uid);
   const tx = client.multi();
   tx.del(journalKey(uid));
+  tx.del(entryDatesKey(uid));
   for (const entry of entries) {
     tx.hset(journalKey(uid), String(entry.id), JSON.stringify(entry));
+    tx.hset(entryDatesKey(uid), String(entry.id), String(entry.date ?? ''));
   }
   queueCopies(tx, uid, entries, oldGameIds);
   await tx.exec();
@@ -291,6 +302,51 @@ export async function getAllGamesJournal(userId?: string): Promise<Omit<JournalE
   const client = getRedisClient();
   await ensureJournalCopies(client, uid); // before asking which games have copies
   return getGamesJournal([...await filedGames(client, uid)], uid);
+}
+
+/** These entries in full, images included. Ones deleted meanwhile are left out. */
+async function readEntries(client: Redis, uid: string, ids: string[]): Promise<any[]> {
+  if (ids.length === 0) return [];
+  const values = await client.hmget(journalKey(uid), ...ids);
+  return values.filter((v): v is string => !!v).map(v => JSON.parse(v));
+}
+
+/** One game's entries in full, images included. */
+export async function getGameJournal(gameId: string, userId?: string): Promise<any[]> {
+  const uid = userId || await getUserId();
+  const client = getRedisClient();
+  await ensureJournalCopies(client, uid);
+  return readEntries(client, uid, await client.hkeys(gameJournalKey(uid, gameId)));
+}
+
+/**
+ * The entries dated from `startDate` to `endDate` (both included), in full.
+ *
+ * The journal says which entries there are; the dates only say which to read. So
+ * an entry whose date isn't noted -- all of them, the first time -- is read to
+ * find it out, and the date noted for next time, unless a save has just done so.
+ */
+export async function getJournalByDate(startDate: string, endDate: string, userId?: string): Promise<any[]> {
+  const uid = userId || await getUserId();
+  const client = getRedisClient();
+  const [ids, dates] = await Promise.all([client.hkeys(journalKey(uid)), client.hgetall(entryDatesKey(uid))]);
+
+  const undated = await readEntries(client, uid, ids.filter(id => dates[id] === undefined));
+  if (undated.length > 0) {
+    const pipeline = client.pipeline();
+    for (const entry of undated) {
+      dates[String(entry.id)] = String(entry.date ?? '');
+      pipeline.hsetnx(entryDatesKey(uid), String(entry.id), dates[String(entry.id)]);
+    }
+    // Only costs the next reader time, so never this one their journal
+    await pipeline.exec().catch(error => console.error('[JOURNAL] Could not note entry dates:', error));
+  }
+
+  const found = new Set(undated.map(entry => String(entry.id)));
+  const wanted = filterEntriesByDate(ids.map(id => ({ id, date: dates[id] ?? '' })), startDate, endDate);
+  const rest = await readEntries(client, uid, wanted.map(({ id }) => id).filter(id => !found.has(id)));
+  // Going by the entry's own date in the end, whatever was noted
+  return filterEntriesByDate([...undated, ...rest], startDate, endDate);
 }
 
 // ============================================================

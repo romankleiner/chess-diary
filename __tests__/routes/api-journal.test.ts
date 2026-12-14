@@ -4,6 +4,8 @@ import { thoughtEntry, moveEntry, summaryEntry } from '../helpers/fixtures';
 
 vi.mock('@/lib/db', () => ({
   getJournal: vi.fn(),
+  getGameJournal: vi.fn(),
+  getJournalByDate: vi.fn(),
   saveJournalEntry: vi.fn(),
   deleteJournalEntry: vi.fn(),
   getGame: vi.fn(),
@@ -23,12 +25,14 @@ vi.mock('@/lib/summary-accuracy', async importOriginal => {
 });
 
 import { GET, POST, DELETE } from '@/app/api/journal/route';
-import { getJournal, saveJournalEntry, deleteJournalEntry, getGame, getAnalysis } from '@/lib/db';
+import { getGameJournal, getJournal, getJournalByDate, saveJournalEntry, deleteJournalEntry, getGame, getAnalysis } from '@/lib/db';
 import { addMissingReviewEvals } from '@/lib/review-eval';
 import { refreshSummaryAccuracy } from '@/lib/summary-accuracy';
 import { Chess } from 'chess.js';
 
 const mockGetJournal = vi.mocked(getJournal);
+const mockGetGameJournal = vi.mocked(getGameJournal);
+const mockGetByDate = vi.mocked(getJournalByDate);
 const mockSaveEntry = vi.mocked(saveJournalEntry);
 const mockDeleteEntry = vi.mocked(deleteJournalEntry);
 const mockGetGame = vi.mocked(getGame);
@@ -144,9 +148,8 @@ describe('GET /api/journal — post-game review evals', () => {
   });
 
   it('reads only the games of the entries it returns', async () => {
-    mockGetJournal.mockResolvedValue([
+    mockGetByDate.mockResolvedValue([
       reviewed({ id: 1, date: '2026-03-10' }),
-      reviewed({ id: 2, date: '2026-04-20', gameId: 'game-222' }),
     ]);
     mockGetGame.mockResolvedValue({ id: 'game-111', pgn: PGN });
     mockGetAnalysis.mockResolvedValue(analysis);
@@ -158,7 +161,7 @@ describe('GET /api/journal — post-game review evals', () => {
   });
 
   it('also fills in the evals when the journal is filtered to one game', async () => {
-    mockGetJournal.mockResolvedValue([reviewed()]);
+    mockGetGameJournal.mockResolvedValue([reviewed()]);
     mockGetGame.mockResolvedValue({ id: 'game-111', pgn: PGN });
     mockGetAnalysis.mockResolvedValue(analysis);
 
@@ -346,40 +349,31 @@ describe('GET /api/journal — accuracy on post-game summaries', () => {
   });
 });
 
-// ─── GET — date filtering ─────────────────────────────────────────────────────
+// ─── GET — reading only what was asked for ───────────────────────────────────
+//
+// The whole journal is 89 MB with its images: a filtered view must never read it.
 
-describe('GET /api/journal — date filter', () => {
-  const entries = [
-    { ...thoughtEntry, date: '2026-03-10' },
-    { ...moveEntry,    date: '2026-03-20' },
-  ];
+describe('GET /api/journal — filters', () => {
+  const get = async (query: string) => (await (await GET(new NextRequest(`http://localhost/api/journal?${query}`))).json()).entries;
 
-  it('filters entries to startDate..endDate (inclusive)', async () => {
-    mockGetJournal.mockResolvedValue(entries);
-    const req = new NextRequest(
-      'http://localhost/api/journal?startDate=2026-03-10&endDate=2026-03-10'
-    );
-    const { entries: result } = await (await GET(req)).json();
-    expect(result).toHaveLength(1);
-    expect(result[0].date).toBe('2026-03-10');
+  it('reads only the dates asked for', async () => {
+    mockGetByDate.mockResolvedValue([thoughtEntry]);
+    expect(await get('startDate=2026-03-10&endDate=2026-03-16')).toEqual([thoughtEntry]);
+    expect(mockGetByDate).toHaveBeenCalledWith('2026-03-10', '2026-03-16');
+    expect(mockGetJournal).not.toHaveBeenCalled();
   });
 
-  it('returns nothing when date range excludes all entries', async () => {
-    mockGetJournal.mockResolvedValue(entries);
-    const req = new NextRequest(
-      'http://localhost/api/journal?startDate=2026-01-01&endDate=2026-01-02'
-    );
-    const { entries: result } = await (await GET(req)).json();
-    expect(result).toHaveLength(0);
+  it('reads only the game asked for, whatever its dates', async () => {
+    mockGetGameJournal.mockResolvedValue([thoughtEntry, moveEntry]);
+    expect(await get('gameId=game-111&startDate=2026-01-01&endDate=2026-01-02')).toHaveLength(2);
+    expect(mockGetGameJournal).toHaveBeenCalledWith('game-111');
+    expect(mockGetJournal).not.toHaveBeenCalled();
+    expect(mockGetByDate).not.toHaveBeenCalled();
   });
 
-  it('returns all entries when startDate equals endDate of the range', async () => {
-    mockGetJournal.mockResolvedValue(entries);
-    const req = new NextRequest(
-      'http://localhost/api/journal?startDate=2026-03-10&endDate=2026-03-20'
-    );
-    const { entries: result } = await (await GET(req)).json();
-    expect(result).toHaveLength(2);
+  it('gives everything when only one end of the range is given', async () => {
+    mockGetJournal.mockResolvedValue([thoughtEntry, moveEntry]);
+    expect(await get('startDate=2026-03-10')).toHaveLength(2);
   });
 });
 

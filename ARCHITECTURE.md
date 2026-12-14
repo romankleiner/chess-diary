@@ -146,6 +146,7 @@ chess-diary:public:blog-links                 — hash: shared gameId → JSON {
 chess-diary:public:blog-tokens                — hash: link token → gameId
 chess-diary:{userId}:journal-by-game:{gameId} — hash: entryId → the entry without its images (the blog and the AI analysis read these)
 chess-diary:{userId}:journal-games            — hash: entryId → its gameId ('' for none), for every entry
+chess-diary:{userId}:journal-dates            — hash: entryId → its date, for every entry (the journal page finds the entries to read by these)
 chess-diary:{userId}:journal-copies-rebuilt   — string, 1-hour TTL: the copies were just rebuilt
 chess-diary:{userId}:directory-key            — string: the author's secret directory key
 chess-diary:public:directory-keys             — hash: directory key → owner userId
@@ -291,7 +292,8 @@ The journal keeps pasted screenshots inline as data URLs, and they are 98% of it
 - **The AI analysis reads them too.** It ran once per journal entry and read the whole journal each time (89 MB by December 2026: several seconds per move before the model was even asked). It now reads the one game's copies. Because what it holds is image-free, it saves only the review (`saveAiReview`, which sets it on the stored entry), never the entry it read, which would erase the images. A failed entry isn't written at all.
 - **So does the game page** (`GET /api/games/[id]`). It used to download every game and the whole journal, and pick out one game's entries in the browser.
 - **So does the list of which games have entries** (`GET /api/journal/summary`, for the Games and Journal pages), through `getAllGamesJournal`: every game's copies, 1.9 MB rather than 89. Saving a post-game summary reads the one game's, to check it has none yet.
-- **Unchanged:** the author's own journal page and the Word export still read the whole journal, images included, since they show them.
+- **The journal page reads only the entries on screen**, in full, since it shows the images: 0.1 MB for the usual seven days rather than 89. A game's are found by its copies (`getGameJournal`), a range of days by `journal-dates` (`getJournalByDate`), which every write keeps in step. The journal itself says which entries there are, so one whose date isn't noted is never missed: it is read to find out, and the date noted for next time. The first visit after this change does that for every entry, so it is as slow as before, once.
+- **Unchanged:** the Word export still reads the whole journal, images included. So does a journal view that covers every day.
 
 ### `lib/access-log.ts`, `lib/blog-visits-server.ts`, `components/BlogVisits.tsx` — Who read the blog
 Every view of the directory (from `app/blog/page.tsx`) and of a game (from the blog-post route, which each blog page calls once) is logged for its author, and shown on the `/visitors` page.

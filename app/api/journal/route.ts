@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getJournal, saveJournalEntry, deleteJournalEntry, getGame, getAnalysis } from '@/lib/db';
-import { getLocalTimestamp, filterEntriesByDate } from '@/lib/timestamps';
+import { getGameJournal, getJournal, getJournalByDate, saveJournalEntry, deleteJournalEntry, getGame, getAnalysis } from '@/lib/db';
+import { getLocalTimestamp } from '@/lib/timestamps';
 import { addMissingReviewEvals } from '@/lib/review-eval';
 import type { JournalEntryLike } from '@/lib/review-eval';
 import { refreshSummaryAccuracy } from '@/lib/summary-accuracy';
@@ -48,21 +48,20 @@ async function withDerivedFields<T extends JournalEntryLike & SummaryEntryLike>(
 
 export async function GET(request: NextRequest) {
   try {
-    const entries = await getJournal();
-
     const { searchParams } = new URL(request.url);
     const gameId = searchParams.get('gameId');
     const startDate = searchParams.get('startDate');
     const endDate = searchParams.get('endDate');
 
-    // A gameId filter is inherently all-time — filtering server-side avoids
-    // shipping the full journal (with inline base64 images) just to render a
-    // handful of entries for one game.
-    const filteredEntries = gameId
-      ? entries.filter((e: any) => e.gameId === gameId)
-      : filterEntriesByDate(entries, startDate, endDate);
+    // Only the entries asked for are read: the whole journal, with its inline
+    // base64 images, takes many seconds. A gameId filter is inherently all-time.
+    const entries = gameId
+      ? await getGameJournal(gameId)
+      : startDate && endDate
+        ? await getJournalByDate(startDate, endDate)
+        : await getJournal();
 
-    return NextResponse.json({ entries: await withDerivedFields(filteredEntries) });
+    return NextResponse.json({ entries: await withDerivedFields(entries) });
   } catch (error) {
     console.error('Error fetching journal entries:', error);
     return NextResponse.json(

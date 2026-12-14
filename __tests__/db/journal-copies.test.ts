@@ -6,8 +6,8 @@ const { store, calls, failures } = vi.hoisted(() => {
   const hashes = new Map<string, Map<string, string>>();
   const strings = new Map<string, string>();
   const calls: Array<{ name: string; key: string; args: unknown[] }> = [];
-  const failures: { hgetall: string | null } = { hgetall: null };
-  return { store: { hashes, strings, clear() { hashes.clear(); strings.clear(); calls.length = 0; failures.hgetall = null; } }, calls, failures };
+  const failures: { hgetall: string | null; hsetnx: boolean } = { hgetall: null, hsetnx: false };
+  return { store: { hashes, strings, clear() { hashes.clear(); strings.clear(); calls.length = 0; failures.hgetall = null; failures.hsetnx = false; } }, calls, failures };
 });
 
 vi.mock('ioredis', () => {
@@ -24,6 +24,13 @@ vi.mock('ioredis', () => {
       const h = store.hashes.get(key); return h ? Object.fromEntries(h) : {};
     },
     async hlen(key: string) { return store.hashes.get(key)?.size ?? 0; },
+    async hkeys(key: string) { return [...(store.hashes.get(key)?.keys() ?? [])]; },
+    async hmget(key: string, ...fields: string[]) { return fields.map(f => store.hashes.get(key)?.get(f) ?? null); },
+    async hsetnx(key: string, field: string, value: string) {
+      if (failures.hsetnx) throw new Error('read only');
+      if (hash(key).has(field)) return 0;
+      hash(key).set(field, value); return 1;
+    },
     async hvals(key: string) { return [...(store.hashes.get(key)?.values() ?? [])]; },
     async get(key: string) { return store.strings.get(key) ?? null; },
     async set(key: string, value: string, ...args: unknown[]) {
@@ -52,7 +59,8 @@ vi.mock('ioredis', () => {
 process.env.REDIS_URL = 'redis://test';
 
 import {
-  JOURNAL_COPIES_REBUILD_SECONDS, deleteJournalEntry, getAllGamesJournal, getGamesJournal, getJournal, getJournalEntry, saveAiReview, saveJournal,
+  JOURNAL_COPIES_REBUILD_SECONDS, deleteJournalEntry, getAllGamesJournal, getGameJournal, getGamesJournal, getJournal,
+  getJournalByDate, getJournalEntry, saveAiReview, saveJournal,
   saveJournalEntry,
 } from '@/lib/db';
 import { IMAGE_FIELDS, entryGameId, withoutImages } from '@/lib/journal-copies';
@@ -61,6 +69,7 @@ const UID = 'alice';
 const JOURNAL = `chess-diary:${UID}:journal`;
 const FILED = `chess-diary:${UID}:journal-games`;
 const copiesOf = (gameId: string) => `chess-diary:${UID}:journal-by-game:${gameId}`;
+const DATES = `chess-diary:${UID}:journal-dates`;
 const REBUILT = `chess-diary:${UID}:journal-copies-rebuilt`;
 
 const IMAGE = 'data:image/png;base64,' + 'A'.repeat(5000);
@@ -312,6 +321,87 @@ describe('getGamesJournal — copies out of step', () => {
     expect(store.strings.has(REBUILT)).toBe(false);
 
     expect((await getGamesJournal(['111'], UID)).map(e => e.id)).toEqual([1]);
+  });
+});
+
+// ─── the journal page: some entries in full ──────────────────────────────────
+
+describe('getGameJournal', () => {
+  it('gives one game’s entries with their images, reading only those', async () => {
+    await saveJournalEntry(entry(1, '111'), UID);
+    await saveJournalEntry(entry(2, '222'), UID);
+    calls.length = 0;
+    expect(await getGameJournal('111', UID)).toEqual([entry(1, '111')]);
+    expect(readWholeJournal()).toBe(false);
+    expect(calls.filter(c => c.name === 'hmget').map(c => c.args)).toEqual([['1']]);
+  });
+
+  it('gives nothing for a game with no entries', async () => {
+    expect(await getGameJournal('999', UID)).toEqual([]);
+  });
+});
+
+describe('getJournalByDate', () => {
+  const on = (id: number, date: string, gameId: string | null = '111') => entry(id, gameId, { date });
+  const idsFor = async (from: string, to: string) => (await getJournalByDate(from, to, UID)).map(e => e.id).sort();
+  /** The entries read in full. */
+  const read = () => calls.filter(c => c.name === 'hmget').flatMap(c => c.args);
+
+  it('gives the entries of those days, both ends included, with their images, reading only those', async () => {
+    for (const e of [on(1, '2026-03-09'), on(2, '2026-03-10'), on(3, '2026-03-12', null), on(4, '2026-03-13')]) await saveJournalEntry(e, UID);
+    calls.length = 0;
+
+    const entries = await getJournalByDate('2026-03-10', '2026-03-12', UID);
+    expect(entries).toEqual([on(2, '2026-03-10'), on(3, '2026-03-12', null)]);
+    expect(read()).toEqual(['2', '3']);
+    expect(readWholeJournal()).toBe(false);
+  });
+
+  it('finds entries whose dates were never noted, and notes them for next time', async () => {
+    const old = [on(1, '2026-03-09'), on(2, '2026-03-10')];
+    store.hashes.set(JOURNAL, new Map(old.map(e => [String(e.id), JSON.stringify(e)])));
+    await saveJournalEntry(on(3, '2026-03-10'), UID);
+
+    expect(await idsFor('2026-03-10', '2026-03-10')).toEqual([2, 3]);
+    expect(Object.fromEntries(store.hashes.get(DATES)!)).toEqual({ '1': '2026-03-09', '2': '2026-03-10', '3': '2026-03-10' });
+
+    calls.length = 0;
+    expect(await idsFor('2026-03-10', '2026-03-10')).toEqual([2, 3]);
+    expect(read()).toEqual(['2', '3']);
+  });
+
+  it('still gives the entries when their dates cannot be noted', async () => {
+    const quiet = vi.spyOn(console, 'error').mockImplementation(() => {});
+    store.hashes.set(JOURNAL, new Map([['1', JSON.stringify(on(1, '2026-03-10'))]]));
+    failures.hsetnx = true;
+    expect(await idsFor('2026-03-10', '2026-03-10')).toEqual([1]);
+    quiet.mockRestore();
+  });
+
+  it('follows an entry moved to another day, and forgets one that is deleted', async () => {
+    await saveJournalEntry(on(1, '2026-03-10'), UID);
+    await saveJournalEntry(on(2, '2026-03-10'), UID);
+    await saveJournalEntry(on(1, '2026-03-20'), UID);
+    expect(await idsFor('2026-03-10', '2026-03-10')).toEqual([2]);
+    expect(await idsFor('2026-03-20', '2026-03-20')).toEqual([1]);
+
+    await deleteJournalEntry(1, UID);
+    expect(store.hashes.get(DATES)!.has('1')).toBe(false);
+    expect(await idsFor('2026-03-20', '2026-03-20')).toEqual([]);
+  });
+
+  it('starts the dates afresh when the whole journal is replaced', async () => {
+    await saveJournalEntry(on(1, '2026-03-10'), UID);
+    await saveJournal([on(2, '2026-03-11')], UID);
+    expect(Object.fromEntries(store.hashes.get(DATES)!)).toEqual({ '2': '2026-03-11' });
+  });
+
+  it('copes with an entry that has no date, without reading it every time', async () => {
+    store.hashes.set(JOURNAL, new Map([['1', JSON.stringify(entry(1, '111', { date: undefined }))]]));
+    expect(await idsFor('2000-01-01', '2100-01-01')).toEqual([]);
+    calls.length = 0;
+    await idsFor('2000-01-01', '2100-01-01');
+    expect(read()).toEqual([]);
   });
 });
 
