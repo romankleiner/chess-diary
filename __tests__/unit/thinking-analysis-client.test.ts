@@ -192,7 +192,7 @@ describe('runThinkingAnalysis — retries', () => {
     expect(calls).toHaveLength(1);
     expect(summarizeRun(result).message).toBe(
       'AI analysis finished, but 1 of 1 entry has no AI comment: The AI request timed out after 290s; ' +
-        'try a lower reasoning effort or a faster model in Settings. Run "Analyze thinking" again to fill it in.'
+        'try a lower reasoning effort or a faster model in Settings. Run the AI analysis again to fill it in.'
     );
   });
 
@@ -465,7 +465,7 @@ describe('summarizeRun', () => {
     expect(summary.ok).toBe(false);
     expect(summary.message).toContain('2 of 5 entries have no AI comment');
     expect(summary.message).toContain('AI service returned 529');
-    expect(summary.message).toContain('Run "Analyze thinking" again');
+    expect(summary.message).toContain('Run the AI analysis again');
   });
 
   it('uses the singular for one entry', () => {

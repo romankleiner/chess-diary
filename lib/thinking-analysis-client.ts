@@ -230,6 +230,6 @@ export function summarizeRun(result: ThinkingRunResult): { ok: boolean; message:
     ok: false,
     message:
       `AI analysis finished, but ${n}${of} ${n === 1 ? 'entry has' : 'entries have'} no AI comment: ` +
-      `${result.failures[0].error}. Run "Analyze thinking" again to fill ${n === 1 ? 'it' : 'them'} in.`,
+      `${result.failures[0].error}. Run the AI analysis again to fill ${n === 1 ? 'it' : 'them'} in.`,
   };
 }

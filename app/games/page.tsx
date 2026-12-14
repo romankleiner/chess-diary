@@ -45,6 +45,8 @@ export default function GamesPage() {
   const [analyzingThinking, setAnalyzingThinking] = useState<string | null>(null);
   const [thinkingProgress, setThinkingProgress] = useState<{ current: number; total: number } | null>(null);
   const [gamesWithEntries, setGamesWithEntries] = useState<Set<string>>(new Set());
+  // Games with at least one AI review, whose button offers to do it again
+  const [gamesWithAiReviews, setGamesWithAiReviews] = useState<Set<string>>(new Set());
   // Whether the journal could be read, so it is known which games have entries
   const [entriesKnown, setEntriesKnown] = useState(false);
 
@@ -86,9 +88,9 @@ export default function GamesPage() {
     setLoadError(null);
     try {
       // Fetch games and journal summary in parallel — one Redis call each.
-      // /api/journal/summary returns only {gameId, entryType} per entry, avoiding
-      // shipping full entries (with inline base64 images) just to derive the
-      // "has entries" / "has summary" sets rendered on this page.
+      // /api/journal/summary returns only {gameId, entryType, hasAiReview} per entry,
+      // avoiding shipping full entries (with inline base64 images) just to derive the
+      // "has entries" / "has summary" / "has AI reviews" sets rendered on this page.
       const [gamesResponse, journalResponse] = await Promise.all([
         fetch('/api/games', { signal: AbortSignal.timeout(15000) }),
         fetch('/api/journal/summary', { signal: AbortSignal.timeout(15000) }),
@@ -107,7 +109,7 @@ export default function GamesPage() {
       setGames(loadedGames);
       console.log('[FRONTEND] Games reloaded');
 
-      // Derive both sets from the single journal payload
+      // Derive the sets from the single journal payload
       const entries: any[] = journalData.entries || [];
       const withSummaries = new Set<string>(
         entries
@@ -123,6 +125,7 @@ export default function GamesPage() {
       );
       setExistingSummaries(withSummaries);
       setGamesWithEntries(withEntries);
+      setGamesWithAiReviews(new Set(entries.filter(e => e.hasAiReview).map(e => String(e.gameId))));
       setEntriesKnown(journalResponse.ok);
     } catch (error) {
       console.error('[FRONTEND] Error loading games:', error);
@@ -214,7 +217,10 @@ export default function GamesPage() {
       await analyzeGame(gameId);
       return;
     }
-    if (!confirm('This will analyze all your journal entries for this game using AI. Continue?')) return;
+    const question = gamesWithAiReviews.has(gameId)
+      ? 'This will analyze all your journal entries for this game again and replace the AI comments they have. Continue?'
+      : 'This will analyze all your journal entries for this game using AI. Continue?';
+    if (!confirm(question)) return;
 
     setAnalyzingThinking(gameId);
     setThinkingProgress(null);
@@ -244,6 +250,8 @@ export default function GamesPage() {
           result = mergeRetry(result, retry);
         }
       }
+
+      if (result.analyzed > 0) setGamesWithAiReviews(prev => new Set(prev).add(gameId));
 
       const summary = summarizeRun(result);
       if (summary.ok) showToast(summary.message);
@@ -442,7 +450,7 @@ export default function GamesPage() {
                         disabled={analyzing === game.id}
                         className="px-3 py-1 bg-orange-500 text-white rounded hover:bg-orange-600 disabled:bg-gray-400 text-sm"
                       >
-                        Re-analyze
+                        Re-run engine
                       </button>
                     </>
                   ) : (
@@ -473,6 +481,8 @@ export default function GamesPage() {
                             <span className="animate-spin">⚙️</span>
                             AI...
                           </>
+                        ) : gamesWithAiReviews.has(game.id) ? (
+                          '🧠 Re-analyze with AI'
                         ) : (
                           '🧠 Analyze Thinking'
                         )}
