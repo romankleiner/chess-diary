@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
+  bestMovesToSan,
   describePosition,
   fenAfterMove,
   formatSanLine,
@@ -278,5 +279,32 @@ describe('playedMovesBefore and lastMoveText', () => {
     expect(lastMoveText(playedMovesBefore(PGN, start))).toBeNull();
     expect(playedMovesBefore(PGN, '8/8/8/8/8/8/8/K6k w - - 0 1')).toBeNull();
     expect(playedMovesBefore('', AFTER_A6)).toBeNull();
+  });
+});
+
+describe('bestMovesToSan', () => {
+  const PGN = '1. e4 e5 2. Nf3 Nc6 3. Bb5 a6';
+  const at = (moveNumber: number, color: string, move: string, bestMove: string | null) => ({ moveNumber, color, move, bestMove });
+
+  it('names the piece, for either side, from the position the move was played in', () => {
+    expect(bestMovesToSan(PGN, [at(2, 'white', 'Nf3', 'f1c4'), at(2, 'black', 'Nc6', 'g8f6'), at(3, 'white', 'Bb5', 'd2d4')]))
+      .toEqual(['Bc4', 'Nf6', 'd4']);
+  });
+
+  it('shows captures, checks, castling and promotions', () => {
+    const line = '1. e4 d5 2. Nf3 dxe4 3. Bc4 exf3 4. O-O fxg2 5. Kxg2';
+    expect(bestMovesToSan(line, [
+      at(2, 'white', 'Nf3', 'e4d5'), at(4, 'white', 'O-O', 'c4f7'), at(4, 'white', 'O-O', 'e1g1'), at(4, 'black', 'fxg2', 'f3g2'),
+    ])).toEqual(['exd5', 'Bxf7+', 'O-O', 'fxg2']);
+    const promote = '[SetUp "1"]\n[FEN "7k/P7/8/8/8/8/8/K7 w - - 0 1"]\n\n1. Kb2 *';
+    expect(bestMovesToSan(promote, [at(1, 'white', 'Kb2', 'a7a8q')])).toEqual(['a8=Q+']);
+  });
+
+  it('leaves a move as stored when it can’t be placed in the game, and is empty when there is none', () => {
+    expect(bestMovesToSan(PGN, [at(2, 'white', 'Nc3', 'f1c4')])).toEqual(['f1c4']); // another game's analysis
+    expect(bestMovesToSan('not a game', [at(1, 'white', 'e4', 'e2e4')])).toEqual(['e2e4']);
+    expect(bestMovesToSan(undefined, [at(1, 'white', 'e4', 'e2e4')])).toEqual(['e2e4']);
+    expect(bestMovesToSan(PGN, [at(1, 'white', 'e4', 'h1h8')])).toEqual(['h1h8']); // not legal there
+    expect(bestMovesToSan(PGN, [at(1, 'white', 'e4', null)])).toEqual(['']);
   });
 });

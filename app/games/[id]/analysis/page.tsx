@@ -1,10 +1,13 @@
 'use client';
 
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { getMoveQuality } from '@/lib/analysis-utils';
 import { countPlies } from '@/lib/game-status';
+import { bestMovesToSan } from '@/lib/position-facts';
+import { Figurines, PieceNotationProvider } from '@/components/Figurines';
+import { PIECE_NOTATION_SETTING, pieceNotation, type PieceNotation } from '@/lib/figurine';
 
 interface MoveAnalysis {
   moveNumber: number;
@@ -51,6 +54,22 @@ export default function GameAnalysisPage() {
   useEffect(() => {
     loadAnalysis();
   }, [gameId]);
+
+  // Figurines or letters, as chosen on the Settings page; figurines if it can't be read
+  const [notation, setNotation] = useState<PieceNotation>('figurines');
+  useEffect(() => {
+    fetch('/api/settings')
+      .then(res => res.json())
+      .then(data => setNotation(pieceNotation(data.settings?.[PIECE_NOTATION_SETTING])))
+      .catch(() => {});
+  }, []);
+
+  // The engine's best moves as a player writes them: Rc3, not c1c3
+  const moves = useMemo(() => {
+    const stored = analysis?.moves ?? [];
+    const best = bestMovesToSan(game?.pgn, stored);
+    return stored.map((move, i) => ({ ...move, bestMove: best[i] }));
+  }, [analysis, game]);
 
   const loadAnalysis = async () => {
     setLoadError(null);
@@ -163,6 +182,7 @@ export default function GameAnalysisPage() {
   }
 
   return (
+    <PieceNotationProvider notation={notation}>
     <div className="space-y-6">
       <div className="flex items-center gap-4">
         <Link href="/games" className="text-blue-600 hover:underline">
@@ -255,16 +275,16 @@ export default function GameAnalysisPage() {
               // Group moves by move number
               const movesByNumber: Record<number, { white?: MoveAnalysis; black?: MoveAnalysis }> = {};
               
-              analysis.moves.forEach(move => {
+              moves.forEach(move => {
                 if (!movesByNumber[move.moveNumber]) {
                   movesByNumber[move.moveNumber] = {};
                 }
                 movesByNumber[move.moveNumber][move.color] = move;
               });
               
-              return Object.entries(movesByNumber).map(([moveNum, moves]) => {
-                const whiteMove = moves.white;
-                const blackMove = moves.black;
+              return Object.entries(movesByNumber).map(([moveNum, pair]) => {
+                const whiteMove = pair.white;
+                const blackMove = pair.black;
                 
                 return (
                   <tr key={moveNum}>
@@ -277,11 +297,11 @@ export default function GameAnalysisPage() {
                       <>
                         <td className="px-4 py-3 whitespace-nowrap text-sm font-semibold border-l border-gray-300 dark:border-gray-600">
                           <span className={`px-2 py-1 rounded text-xs font-semibold ${getMoveQualityColor(whiteMove.moveQuality)}`}>
-                            {whiteMove.move}
+                            <Figurines>{whiteMove.move}</Figurines>
                           </span>
                         </td>
                         <td className="px-4 py-3 whitespace-nowrap text-sm text-gray-500">
-                          {whiteMove.bestMove || '-'}
+                          <Figurines>{whiteMove.bestMove || '-'}</Figurines>
                         </td>
                         <td className="px-4 py-3 whitespace-nowrap text-sm font-mono">
                           {formatEval(whiteMove.evaluation)}
@@ -306,11 +326,11 @@ export default function GameAnalysisPage() {
                       <>
                         <td className="px-4 py-3 whitespace-nowrap text-sm font-semibold border-l border-gray-300 dark:border-gray-600">
                           <span className={`px-2 py-1 rounded text-xs font-semibold ${getMoveQualityColor(blackMove.moveQuality)}`}>
-                            {blackMove.move}
+                            <Figurines>{blackMove.move}</Figurines>
                           </span>
                         </td>
                         <td className="px-4 py-3 whitespace-nowrap text-sm text-gray-500">
-                          {blackMove.bestMove || '-'}
+                          <Figurines>{blackMove.bestMove || '-'}</Figurines>
                         </td>
                         <td className="px-4 py-3 whitespace-nowrap text-sm font-mono">
                           {formatEval(blackMove.evaluation)}
@@ -354,5 +374,6 @@ export default function GameAnalysisPage() {
         </p>
       </div>
     </div>
+    </PieceNotationProvider>
   );
 }

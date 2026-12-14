@@ -104,6 +104,32 @@ export function uciLineToSan(
 }
 
 /**
+ * An analysis's best moves in SAN ("Rc3"), in the order given. They are stored as
+ * the engine writes them ("c1c3"), which says neither the piece nor the capture, so
+ * each is replayed from its position in the game. One that can't be placed, because
+ * the PGN isn't the game that was analysed, is given as stored.
+ */
+export function bestMovesToSan(
+  pgn: string | null | undefined,
+  moves: ReadonlyArray<{ moveNumber: number; color: string; move: string; bestMove?: string | null }>,
+): string[] {
+  let played: Move[] = [];
+  try {
+    const game = new Chess();
+    game.loadPgn(pgn ?? '');
+    played = game.history({ verbose: true });
+  } catch {
+    // an unreadable PGN: every move as stored
+  }
+  return moves.map(({ moveNumber, color, move, bestMove }) => {
+    if (!bestMove) return '';
+    const at = played[(moveNumber - 1) * 2 + (color === 'black' ? 1 : 0)];
+    if (at?.san !== move) return bestMove;
+    return uciLineToSan(at.before, bestMove).sans[0] ?? bestMove;
+  });
+}
+
+/**
  * Format SAN moves with move numbers, starting from the move number and side to
  * move in `startFen`: "13. Nxe5 Nxe5 14. d4", or "13... Nxe5 14. d4" when Black
  * moves first. A lone move is returned bare unless `bareSingle` is false.
