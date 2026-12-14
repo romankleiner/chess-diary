@@ -1,9 +1,10 @@
 import { vi, describe, it, expect, beforeEach } from 'vitest';
 import { NextRequest } from 'next/server';
-import { gameA, summaryEntry, analysisA } from '../helpers/fixtures';
+import { gameA, summaryEntry, thoughtEntry, analysisA } from '../helpers/fixtures';
 
 vi.mock('@/lib/db', () => ({
-  getJournal: vi.fn(),
+  getGamesJournal: vi.fn(),
+  getJournal: vi.fn(), // only so tests can assert the route never calls it
   getGame: vi.fn(),
   getAnalysis: vi.fn(),
   getSetting: vi.fn(),
@@ -17,11 +18,11 @@ vi.mock('@/lib/blog-directory-server', () => ({
 
 import { GET, POST, PUT } from '@/app/api/journal/post-game-summary/route';
 import {
-  getJournal, getGame, getAnalysis, getSetting, saveJournalEntry, getJournalEntry, publishBlog,
+  getGamesJournal, getJournal, getGame, getAnalysis, getSetting, saveJournalEntry, getJournalEntry, publishBlog,
 } from '@/lib/db';
 import { clearBlogDirectoryCache } from '@/lib/blog-directory-server';
 
-const mockGetJournal = vi.mocked(getJournal);
+const mockGetJournal = vi.mocked(getGamesJournal);
 const mockGetGame = vi.mocked(getGame);
 const mockGetAnalysis = vi.mocked(getAnalysis);
 const mockGetSetting = vi.mocked(getSetting);
@@ -51,6 +52,16 @@ describe('GET /api/journal/post-game-summary', () => {
     );
     const { summary } = await (await GET(req)).json();
     expect(summary.id).toBe(summaryEntry.id);
+  });
+
+  it('finds it among the game’s other entries, reading that game only', async () => {
+    mockGetJournal.mockResolvedValue([thoughtEntry, summaryEntry]);
+    const req = new NextRequest(
+      `http://localhost/api/journal/post-game-summary?gameId=${summaryEntry.gameId}`
+    );
+    expect((await (await GET(req)).json()).summary.id).toBe(summaryEntry.id);
+    expect(mockGetJournal).toHaveBeenCalledWith([summaryEntry.gameId]);
+    expect(getJournal).not.toHaveBeenCalled();
   });
 
   it('returns null when no summary exists for the game', async () => {
@@ -87,6 +98,8 @@ describe('POST /api/journal/post-game-summary — validation', () => {
       body: JSON.stringify({ gameId: summaryEntry.gameId, reflections: {} }),
     });
     expect((await POST(req)).status).toBe(409);
+    expect(mockSaveEntry).not.toHaveBeenCalled();
+    expect(getJournal).not.toHaveBeenCalled();
   });
 });
 
@@ -105,6 +118,17 @@ describe('POST /api/journal/post-game-summary — success with analysis', () => 
     mockGetGame.mockResolvedValue(gameA);
     mockGetAnalysis.mockResolvedValue(analysisA);
     mockGetSetting.mockResolvedValue('testuser'); // username for computeStatistics
+  });
+
+  it('saves one when the game has other entries but no summary yet', async () => {
+    mockGetJournal.mockResolvedValue([thoughtEntry]);
+    const req = new NextRequest('http://localhost/api/journal/post-game-summary', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ gameId: gameA.id, reflections }),
+    });
+    expect((await POST(req)).status).toBe(200);
+    expect(mockSaveEntry).toHaveBeenCalledOnce();
   });
 
   it('returns 200 with success:true', async () => {

@@ -1,9 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getJournal, getGame, getAnalysis, getSetting, saveJournalEntry, getJournalEntry, publishBlog } from '@/lib/db';
+import { getGamesJournal, getGame, getAnalysis, getSetting, saveJournalEntry, getJournalEntry, publishBlog } from '@/lib/db';
 import { computeStatistics } from '@/lib/analysis-utils';
 import { getLocalTimestamp } from '@/lib/timestamps';
 import { clearBlogDirectoryCache } from '@/lib/blog-directory-server';
 import { isGameOver } from '@/lib/game-status';
+
+/** The game's post-game summary, if it has one: read from that game's image-free copies, not the whole journal. */
+async function findSummary(gameId: string) {
+  const entries = await getGamesJournal([String(gameId)]);
+  return entries.find(e => e.entryType === 'post_game_summary') ?? null;
+}
 
 // GET: Check if a post-game summary exists for a gameId
 export async function GET(request: NextRequest) {
@@ -15,14 +21,7 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ error: 'gameId required' }, { status: 400 });
     }
 
-    // Still needs full journal scan — no secondary index for entryType+gameId
-    const entries = await getJournal();
-
-    const summary = entries.find(
-      (e: any) => e.entryType === 'post_game_summary' && e.gameId === gameId
-    );
-
-    return NextResponse.json({ summary: summary || null });
+    return NextResponse.json({ summary: await findSummary(gameId) });
   } catch (error) {
     console.error('Error fetching post-game summary:', error);
     return NextResponse.json({ error: 'Failed to fetch summary' }, { status: 500 });
@@ -39,17 +38,14 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'gameId required' }, { status: 400 });
     }
 
-    const [journalEntries, game, gameAnalysis, username] = await Promise.all([
-      getJournal(),  // needed for duplicate check
+    const [existing, game, gameAnalysis, username] = await Promise.all([
+      findSummary(gameId),
       getGame(gameId),
       getAnalysis(gameId),
       getSetting('chesscom_username'),
     ]);
 
     // Prevent duplicates
-    const existing = journalEntries.find(
-      (e: any) => e.entryType === 'post_game_summary' && e.gameId === gameId
-    );
     if (existing) {
       return NextResponse.json(
         { error: 'Post-game summary already exists for this game' },
