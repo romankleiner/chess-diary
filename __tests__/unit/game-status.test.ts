@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { Chess } from 'chess.js';
-import { SHORT_GAME_MOVES, countPlies, isVeryShortGame, splitVeryShortGames } from '@/lib/game-status';
+import { describeFetch, SHORT_GAME_MOVES, countPlies, isVeryShortGame, splitVeryShortGames } from '@/lib/game-status';
 
 const pliesByChessJs = (pgn: string) => {
   const chess = new Chess();
@@ -127,5 +127,17 @@ describe('splitVeryShortGames', () => {
 
   it('copes with no games', () => {
     expect(splitVeryShortGames([], new Set())).toEqual({ kept: [], veryShort: [] });
+  });
+});
+
+describe('describeFetch', () => {
+  it.each([
+    [{ newGames: 0, finishedGames: 0, activeGames: 6 }, 'No new games · 6 in progress'],
+    [{ newGames: 1, finishedGames: 0, activeGames: 7 }, '1 new game · 7 in progress'],
+    [{ newGames: 2, finishedGames: 1, activeGames: 6 }, '2 new games, 1 finished · 6 in progress'],
+    [{ newGames: 0, finishedGames: 2, activeGames: 0 }, 'No new games, 2 finished · 0 in progress'],
+    [{ newGames: 3, finishedGames: 0, activeGames: null }, '3 new games'],
+  ])('%o → %s', (counts, text) => {
+    expect(describeFetch(counts)).toBe(text);
   });
 });

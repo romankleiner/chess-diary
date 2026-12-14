@@ -66,3 +66,21 @@ export function splitVeryShortGames<T extends { id: string; result?: unknown; pg
   }
   return { kept, veryShort };
 }
+
+/** What a fetch from Chess.com brought, beyond what was already stored. */
+export interface FetchCounts {
+  /** Not stored before */
+  newGames: number;
+  /** Stored as in progress, and over now */
+  finishedGames: number;
+  /** In progress now; null when Chess.com didn't say */
+  activeGames: number | null;
+}
+
+/** "2 new games, 1 finished · 6 in progress": what to tell the user after a fetch. Browser-safe. */
+export function describeFetch({ newGames, finishedGames, activeGames }: FetchCounts): string {
+  const news = newGames === 0 ? 'No new games' : `${newGames} new game${newGames === 1 ? '' : 's'}`;
+  const finished = finishedGames > 0 ? `, ${finishedGames} finished` : '';
+  const active = activeGames !== null ? ` · ${activeGames} in progress` : '';
+  return `${news}${finished}${active}`;
+}

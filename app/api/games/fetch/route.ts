@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { fetchPlayerGames, fetchActiveGames, parseChessComGame } from '@/lib/chesscom';
 import { getSetting, getGames, saveGame } from '@/lib/db';
+import { isGameOver, type FetchCounts } from '@/lib/game-status';
 
 export async function POST(request: NextRequest) {
   try {
@@ -43,6 +44,10 @@ export async function POST(request: NextRequest) {
     fetchPromises.push(fetchActiveGames(username).catch(() => null));
 
     const fetchResults = await Promise.all(fetchPromises);
+    if (fetchResults.every(data => data === null)) {
+      return NextResponse.json({ error: 'Could not get games from Chess.com. Try again in a moment.' }, { status: 502 });
+    }
+    const activeKnown = fetchResults[fetchResults.length - 1] !== null;
     const allGames: any[] = [];
     for (const data of fetchResults) {
       if (data?.games) allGames.push(...data.games);
@@ -81,11 +86,15 @@ export async function POST(request: NextRequest) {
       return saveGame(game.id, merged);
     }));
     
-    return NextResponse.json({ 
-      success: true, 
-      newGames: uniqueGames.length, 
-      games: uniqueGames 
-    });
+    // Every fetch brings back this month's and last month's games as well as the
+    // active ones, nearly all of them stored already: count only what changed.
+    const counts: FetchCounts = {
+      newGames: uniqueGames.filter(g => !existingGames[g.id]).length,
+      finishedGames: uniqueGames.filter(g => existingGames[g.id] && !isGameOver(existingGames[g.id].result) && isGameOver(g.result)).length,
+      activeGames: activeKnown ? uniqueGames.filter(g => !isGameOver(g.result)).length : null,
+    };
+
+    return NextResponse.json({ success: true, ...counts, games: uniqueGames });
   } catch (error) {
     console.error('Error fetching games:', error);
     return NextResponse.json(

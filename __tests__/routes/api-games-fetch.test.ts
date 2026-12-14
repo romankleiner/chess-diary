@@ -164,3 +164,47 @@ describe('POST /api/games/fetch — response shape', () => {
     expect(typeof newGames).toBe('number');
   });
 });
+
+// ─── what is new ──────────────────────────────────────────────────────────────
+//
+// A fetch brings back two months of games however often it is run, so the number
+// of games it returned says nothing about how many are new.
+
+describe('POST /api/games/fetch — counts', () => {
+  const game = (id: string, result: string | null) => ({ ...gameA, id, result });
+  /** Chess.com lists these, and these are stored already. */
+  const fetchWith = async (listed: ReturnType<typeof game>[], stored: ReturnType<typeof game>[]) => {
+    mockGetSetting.mockResolvedValue('testuser');
+    mockFetchArchived.mockResolvedValue({ games: listed });
+    mockParse.mockImplementation((raw: unknown) => raw as typeof gameA);
+    mockGetGames.mockResolvedValue(Object.fromEntries(stored.map(g => [g.id, g])));
+    return (await POST(makeReq())).json();
+  };
+
+  it('counts no games as new when all of them are stored already', async () => {
+    const games = [game('1', 'win'), game('2', 'loss'), game('3', null)];
+    expect(await fetchWith(games, games)).toMatchObject({ newGames: 0, finishedGames: 0, activeGames: 1 });
+  });
+
+  it('counts the games not stored before, and those that have finished since', async () => {
+    const listed = [game('1', 'win'), game('2', 'loss'), game('3', null), game('4', null), game('5', 'draw')];
+    const stored = [game('1', 'win'), game('2', null), game('3', null)];
+    // 4 and 5 are new; 2 was in progress. 5 is new, not "finished" as well.
+    expect(await fetchWith(listed, stored)).toMatchObject({ newGames: 2, finishedGames: 1, activeGames: 2 });
+  });
+
+  it('does not say how many are in progress when Chess.com did not', async () => {
+    mockFetchActive.mockRejectedValue(new Error('down'));
+    expect(await fetchWith([game('1', 'win')], [])).toMatchObject({ newGames: 1, activeGames: null });
+  });
+
+  it('reports a failure, rather than no new games, when Chess.com cannot be reached', async () => {
+    mockGetSetting.mockResolvedValue('testuser');
+    mockFetchArchived.mockRejectedValue(new Error('down'));
+    mockFetchActive.mockRejectedValue(new Error('down'));
+    const res = await POST(makeReq());
+    expect(res.status).toBe(502);
+    expect((await res.json()).error).toMatch(/Chess\.com/);
+    expect(mockSaveGame).not.toHaveBeenCalled();
+  });
+});

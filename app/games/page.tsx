@@ -6,7 +6,7 @@ import PostGameSummaryForm from '@/components/PostGameSummaryForm';
 import BlogPostModal from '@/components/BlogPostModal';
 import { countThinkingEntries, mergeRetry, runThinkingAnalysis, summarizeRun } from '@/lib/thinking-analysis-client';
 import { runEngineAnalysis } from '@/lib/engine-analysis-client';
-import { SHORT_GAME_MOVES, splitVeryShortGames } from '@/lib/game-status';
+import { SHORT_GAME_MOVES, describeFetch, splitVeryShortGames } from '@/lib/game-status';
 
 interface Game {
   id: string;
@@ -156,7 +156,7 @@ export default function GamesPage() {
       const response = await fetch('/api/games/fetch', { method: 'POST' });
       const data = await response.json();
       if (data.success) {
-        showToast(`✅ Fetched ${data.newGames} new games`);
+        showToast(`✅ ${describeFetch(data)}`);
         await loadGames();
       } else {
         alert(data.error || 'Fetch failed');
