@@ -57,6 +57,9 @@ export interface MoveSection {
   engineEval: EngineEval | null;
   aiReview: string | null;
   postReview: string | null;
+  /** Written after the game as a question for the reader (`thinking` holds it), so
+   *  it is shown before they guess and costs them nothing. Absent on older posts. */
+  addedAfterGame?: boolean;
 }
 
 // 'puzzle'          — board shown; guess by dragging pieces
@@ -213,7 +216,7 @@ export function renderProse(text: string, paragraphClass?: string, options: Pros
 // (as in the overall-summary card), cyan for the AI, amber for the post-game
 // review. `footer` holds secondary facts such as the move that was played.
 
-type CommentaryTone = 'thinking' | 'ai' | 'postgame';
+type CommentaryTone = 'thinking' | 'question' | 'ai' | 'postgame';
 
 // Written out in full so Tailwind sees every class.
 const TONES: Record<CommentaryTone, {
@@ -221,6 +224,13 @@ const TONES: Record<CommentaryTone, {
 }> = {
   thinking: {
     icon: '💭', label: 'My thinking',
+    box:    'border-purple-200 dark:border-purple-800 border-l-purple-400 dark:border-l-purple-500',
+    header: 'bg-purple-50 dark:bg-purple-900/30 border-purple-200 dark:border-purple-800',
+    title:  'text-purple-700 dark:text-purple-300',
+    footer: 'bg-purple-50/50 dark:bg-purple-900/20 border-purple-100 dark:border-purple-900/60',
+  },
+  question: {
+    icon: '❓', label: 'Written after the game',
     box:    'border-purple-200 dark:border-purple-800 border-l-purple-400 dark:border-l-purple-500',
     header: 'bg-purple-50 dark:bg-purple-900/30 border-purple-200 dark:border-purple-800',
     title:  'text-purple-700 dark:text-purple-300',
@@ -278,6 +288,7 @@ function CommentaryBlock({ tone, children, footer, compact = false }: Commentary
 }
 
 export const ThinkingBlock = (props: CommentaryBlockProps) => <CommentaryBlock tone="thinking" {...props} />;
+export const QuestionBlock = (props: CommentaryBlockProps) => <CommentaryBlock tone="question" {...props} />;
 export const AiAnalysisBlock = (props: CommentaryBlockProps) => <CommentaryBlock tone="ai" {...props} />;
 export const PostGameBlock = (props: CommentaryBlockProps) => <CommentaryBlock tone="postgame" {...props} />;
 
@@ -574,6 +585,11 @@ export function MoveSectionCard({ section }: { section: MoveSection }) {
           </p>
         )}
 
+        {/* ── A question written after the game, asked before the guess ── */}
+        {section.addedAfterGame && (
+          <QuestionBlock compact>{renderProse(section.thinking, undefined, AUTHOR_WORDS)}</QuestionBlock>
+        )}
+
         {/* ── Interactive/display board (all puzzle sections) ─────── */}
         {/* Stays mounted after solving so position + highlights are preserved. */}
         {canInteract && (
@@ -647,7 +663,7 @@ export function MoveSectionCard({ section }: { section: MoveSection }) {
 
             {/* Reveal / give-up buttons */}
             <div className="flex gap-2 flex-wrap">
-              {phase === 'puzzle' && (
+              {phase === 'puzzle' && !section.addedAfterGame && (
                 <button
                   onClick={() => {
                     setPhase('thinking_shown');
@@ -660,7 +676,8 @@ export function MoveSectionCard({ section }: { section: MoveSection }) {
                   💭 Reveal thinking
                 </button>
               )}
-              {phase === 'thinking_shown' && (
+              {/* With no thinking to reveal first, a question can be given up at once */}
+              {(phase === 'thinking_shown' || (phase === 'puzzle' && section.addedAfterGame)) && (
                 <button
                   onClick={() => setPhase('complete')}
                   className="text-xs px-3 py-1.5 border border-gray-300 dark:border-gray-600 rounded-lg hover:bg-gray-50 dark:hover:bg-gray-700 text-gray-700 dark:text-gray-300 transition-colors"
@@ -673,7 +690,7 @@ export function MoveSectionCard({ section }: { section: MoveSection }) {
         )}
 
         {/* ── Thinking ─────────────────────────────────────────────── */}
-        {(phase === 'thinking_shown' || phase === 'complete') && (
+        {(phase === 'thinking_shown' || phase === 'complete') && !section.addedAfterGame && (
           <ThinkingBlock
             compact
             footer={
@@ -969,7 +986,10 @@ export function SectionBody({ section, phase }: {
   const solved = phase === 'complete';
   return (
     <>
-      <ThinkingBlock>{renderProse(section.thinking, undefined, AUTHOR_WORDS)}</ThinkingBlock>
+      {/* A question written after the game is already shown above, before the guess */}
+      {!section.addedAfterGame && (
+        <ThinkingBlock>{renderProse(section.thinking, undefined, AUTHOR_WORDS)}</ThinkingBlock>
+      )}
 
       {/* Engine eval + diff, shown as soon as the move is revealed */}
       {solved && section.engineEval && (
@@ -1486,6 +1506,11 @@ function WalkthroughMoveCard({ section, game, startPly, guessPly, state, qualiti
                 ▶ Play through to my next commentated move
               </p>
             )}
+            {/* A question written after the game is the puzzle's prompt: shown
+                from the moment the reader reaches the move, for no points */}
+            {section.addedAfterGame && (atPuzzle || resolved) && (
+              <QuestionBlock>{renderProse(section.thinking, undefined, AUTHOR_WORDS)}</QuestionBlock>
+            )}
             {atPuzzle && (
               <div className="text-center space-y-0.5">
                 {section.opponentLastMove && (
@@ -1620,7 +1645,7 @@ function WalkthroughMoveCard({ section, game, startPly, guessPly, state, qualiti
             {/* ── Puzzle controls ──────────────────────────────────────── */}
             {atPuzzle && (
               <div className="flex gap-2 flex-wrap">
-                {phase === 'puzzle' && (
+                {phase === 'puzzle' && !section.addedAfterGame && (
                   <button
                     onClick={() => {
                       setPhase('thinking_shown');

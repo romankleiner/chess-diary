@@ -1,12 +1,14 @@
 'use client';
 
-import { useEffect, useMemo, useState } from 'react';
+import { Fragment, useEffect, useMemo, useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import Link from 'next/link';
 import { getMoveQuality } from '@/lib/analysis-utils';
-import { countPlies } from '@/lib/game-status';
+import { countPlies, isGameOver } from '@/lib/game-status';
 import { bestMovesToSan } from '@/lib/position-facts';
+import { anchorEntries, authorColor, commentEntries, gamePlies, plyOf } from '@/lib/entry-anchors';
 import { Figurines, PieceNotationProvider } from '@/components/Figurines';
+import { MoveNotePanel, type NoteEntry } from '@/components/MoveNotePanel';
 import { PIECE_NOTATION_SETTING, pieceNotation, type PieceNotation } from '@/lib/figurine';
 
 interface MoveAnalysis {
@@ -50,19 +52,16 @@ export default function GameAnalysisPage() {
   const [game, setGame] = useState<Game | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
+  // The game's journal entries, without their images, and the move whose notes are open
+  const [entries, setEntries] = useState<NoteEntry[]>([]);
+  const [username, setUsername] = useState<string | null>(null);
+  const [openPly, setOpenPly] = useState<number | null>(null);
+  // Figurines or letters, as chosen on the Settings page; figurines if it can't be read
+  const [notation, setNotation] = useState<PieceNotation>('figurines');
 
   useEffect(() => {
     loadAnalysis();
   }, [gameId]);
-
-  // Figurines or letters, as chosen on the Settings page; figurines if it can't be read
-  const [notation, setNotation] = useState<PieceNotation>('figurines');
-  useEffect(() => {
-    fetch('/api/settings')
-      .then(res => res.json())
-      .then(data => setNotation(pieceNotation(data.settings?.[PIECE_NOTATION_SETTING])))
-      .catch(() => {});
-  }, []);
 
   // The engine's best moves as a player writes them: Rc3, not c1c3
   const moves = useMemo(() => {
@@ -71,22 +70,49 @@ export default function GameAnalysisPage() {
     return stored.map((move, i) => ({ ...move, bestMove: best[i] }));
   }, [analysis, game]);
 
+  // Which of my moves I commented on during the game, and which have a question
+  // for blog readers written since, found as the blog finds them
+  const plies = useMemo(() => gamePlies(game?.pgn), [game]);
+  const color = game ? authorColor(game, username) : 'white';
+  const marks = useMemo(() => {
+    const byPly = new Map<number, { thoughts: NoteEntry[]; question: NoteEntry | null }>();
+    if (!plies) return byPly;
+    const comments = commentEntries(entries);
+    anchorEntries(comments, plies, color).forEach((ply, i) => {
+      if (ply === null) return;
+      const mark = byPly.get(ply) ?? { thoughts: [], question: null };
+      if (comments[i].addedAfterGame) mark.question = comments[i];
+      else mark.thoughts.push(comments[i]);
+      byPly.set(ply, mark);
+    });
+    return byPly;
+  }, [entries, plies, color]);
+  const canAsk = !!plies && isGameOver(game?.result);
+  const myMoveCount = plies ? plies.filter((_, p) => (p % 2 === 0 ? 'white' : 'black') === color).length : 0;
+  const thoughtCount = [...marks.values()].filter(m => m.thoughts.length > 0).length;
+  const questionCount = [...marks.values()].filter(m => m.question && m.thoughts.length === 0).length;
+
   const loadAnalysis = async () => {
     setLoadError(null);
     try {
-      // Fetch game info and analysis in parallel, both with a generous timeout.
-      const [gamesResponse, analysisResponse] = await Promise.all([
-        fetch('/api/games', { signal: AbortSignal.timeout(15000) }),
+      // The game with its entries, its analysis, and the settings, in parallel
+      // and each with a generous timeout
+      const [gameResponse, analysisResponse, settingsResponse] = await Promise.all([
+        fetch(`/api/games/${encodeURIComponent(gameId)}`, { signal: AbortSignal.timeout(15000) }),
         fetch(`/api/games/${gameId}/analysis`, { signal: AbortSignal.timeout(15000) }),
+        fetch('/api/settings', { signal: AbortSignal.timeout(15000) }).catch(() => null),
       ]);
 
-      const [gamesData, analysisData] = await Promise.all([
-        gamesResponse.json(),
+      const [gameData, analysisData, settingsData] = await Promise.all([
+        gameResponse.json(),
         analysisResponse.json(),
+        settingsResponse?.ok ? settingsResponse.json().catch(() => null) : null,
       ]);
 
-      const gameInfo = gamesData.games?.find((g: Game) => g.id === gameId) ?? null;
-      setGame(gameInfo);
+      setGame(gameData.game ?? null);
+      setEntries(gameData.entries ?? []);
+      setUsername(settingsData?.settings?.chesscom_username ?? null);
+      setNotation(pieceNotation(settingsData?.settings?.[PIECE_NOTATION_SETTING]));
 
       if (analysisData.analysis) {
         setAnalysis(analysisData.analysis);
@@ -151,6 +177,102 @@ export default function GameAnalysisPage() {
     // Already in pawn units
     const pawns = evaluation.toFixed(2);
     return evaluation > 0 ? `+${pawns}` : pawns;
+  };
+
+  // 💭 where I commented on the move during the game, ❓ where it has a question
+  // for blog readers, + to write one; each opens the move's notes under its row.
+  // Only on my moves: those are what blog readers guess.
+  const noteMark = (move: MoveAnalysis) => {
+    if (move.color !== color) return null;
+    const ply = plyOf(move.moveNumber, move.color);
+    const mark = marks.get(ply);
+    const open = openPly === ply;
+    const toggle = () => setOpenPly(open ? null : ply);
+    const base = 'ml-1.5 align-middle rounded px-1 leading-none';
+    if (mark?.thoughts.length) {
+      return (
+        <button onClick={toggle} aria-expanded={open} className={`${base} hover:bg-purple-100 dark:hover:bg-purple-900`}
+          title={`Your comment during the game: ${mark.thoughts[0].content.slice(0, 200)}`}>
+          💭
+        </button>
+      );
+    }
+    if (mark?.question) {
+      return (
+        <button onClick={toggle} aria-expanded={open} className={`${base} hover:bg-purple-100 dark:hover:bg-purple-900`}
+          title={`Your question for blog readers: ${mark.question.content.slice(0, 200)}`}>
+          ❓
+        </button>
+      );
+    }
+    if (!canAsk) return null;
+    return (
+      <button onClick={toggle} aria-expanded={open}
+        className={`${base} text-gray-400 hover:text-purple-700 hover:bg-purple-100 dark:hover:text-purple-300 dark:hover:bg-purple-900 font-semibold`}
+        title="Ask blog readers to find this move" aria-label="Add a question for blog readers on this move">
+        +
+      </button>
+    );
+  };
+
+  const moveCells = (move: MoveAnalysis | undefined) => move ? (
+    <>
+      <td className="px-4 py-3 whitespace-nowrap text-sm font-semibold border-l border-gray-300 dark:border-gray-600">
+        <span className={`px-2 py-1 rounded text-xs font-semibold ${getMoveQualityColor(move.moveQuality)}`}>
+          <Figurines>{move.move}</Figurines>
+        </span>
+        {noteMark(move)}
+      </td>
+      <td className="px-4 py-3 whitespace-nowrap text-sm text-gray-500">
+        <Figurines>{move.bestMove || '-'}</Figurines>
+      </td>
+      <td className="px-4 py-3 whitespace-nowrap text-sm font-mono">
+        {formatEval(move.evaluation)}
+      </td>
+      <td className="px-4 py-3 whitespace-nowrap text-sm">
+        <span className={`font-semibold ${getLossTextColor(move.moveQuality)}`} title={gradedNote(move)}>
+          {move.centipawnLoss}
+        </span>
+      </td>
+    </>
+  ) : (
+    <>
+      <td className="px-4 py-3 border-l border-gray-300 dark:border-gray-600"></td>
+      <td className="px-4 py-3"></td>
+      <td className="px-4 py-3"></td>
+      <td className="px-4 py-3"></td>
+    </>
+  );
+
+  // The open move's notes, under its row
+  const notePanel = (move: MoveAnalysis | undefined) => {
+    if (!move || !plies) return null;
+    const ply = plyOf(move.moveNumber, move.color);
+    if (openPly !== ply || !plies[ply]) return null;
+    const mark = marks.get(ply);
+    return (
+      <tr>
+        <td colSpan={9} className="px-4 pb-4 pt-1 bg-purple-50/50 dark:bg-purple-900/10">
+          <MoveNotePanel
+            key={ply}
+            gameId={gameId}
+            ply={ply}
+            san={plies[ply].san}
+            thoughts={mark?.thoughts ?? []}
+            question={mark?.question ?? null}
+            onSaved={entry => {
+              setEntries(prev => [...prev.filter(e => e.id !== entry.id), entry]);
+              setOpenPly(null);
+            }}
+            onDeleted={id => {
+              setEntries(prev => prev.filter(e => e.id !== id));
+              setOpenPly(null);
+            }}
+            onClose={() => setOpenPly(null)}
+          />
+        </td>
+      </tr>
+    );
   };
 
   if (loading) {
@@ -224,6 +346,19 @@ export default function GameAnalysisPage() {
           <p>Date: {game.date}</p>
           <p>Analyzed: {new Date(analysis.analyzedAt).toLocaleString()}</p>
         </div>
+
+        {/* Where I said something, and where a blog reader could still be asked */}
+        {plies && (
+          <p className="mt-4 text-sm text-gray-600 dark:text-gray-300">
+            💭 You commented on {thoughtCount} of your {myMoveCount} moves during the game
+            {questionCount > 0 && <> · ❓ {questionCount} {questionCount === 1 ? 'question' : 'questions'} for blog readers since</>}
+            {canAsk && (
+              <span className="text-gray-500 dark:text-gray-400">
+                {' '}· click <span className="font-semibold">+</span> by any other move of yours to ask readers to find it
+              </span>
+            )}
+          </p>
+        )}
       </div>
 
       <div className="bg-white dark:bg-gray-800 rounded-lg shadow overflow-hidden">
@@ -282,76 +417,19 @@ export default function GameAnalysisPage() {
                 movesByNumber[move.moveNumber][move.color] = move;
               });
               
-              return Object.entries(movesByNumber).map(([moveNum, pair]) => {
-                const whiteMove = pair.white;
-                const blackMove = pair.black;
-                
-                return (
-                  <tr key={moveNum}>
+              return Object.entries(movesByNumber).map(([moveNum, pair]) => (
+                <Fragment key={moveNum}>
+                  <tr>
                     <td className="px-4 py-3 whitespace-nowrap text-sm font-medium">
                       {moveNum}.
                     </td>
-                    
-                    {/* White's move */}
-                    {whiteMove ? (
-                      <>
-                        <td className="px-4 py-3 whitespace-nowrap text-sm font-semibold border-l border-gray-300 dark:border-gray-600">
-                          <span className={`px-2 py-1 rounded text-xs font-semibold ${getMoveQualityColor(whiteMove.moveQuality)}`}>
-                            <Figurines>{whiteMove.move}</Figurines>
-                          </span>
-                        </td>
-                        <td className="px-4 py-3 whitespace-nowrap text-sm text-gray-500">
-                          <Figurines>{whiteMove.bestMove || '-'}</Figurines>
-                        </td>
-                        <td className="px-4 py-3 whitespace-nowrap text-sm font-mono">
-                          {formatEval(whiteMove.evaluation)}
-                        </td>
-                        <td className="px-4 py-3 whitespace-nowrap text-sm">
-                          <span className={`font-semibold ${getLossTextColor(whiteMove.moveQuality)}`} title={gradedNote(whiteMove)}>
-                            {whiteMove.centipawnLoss}
-                          </span>
-                        </td>
-                      </>
-                    ) : (
-                      <>
-                        <td className="px-4 py-3 border-l border-gray-300 dark:border-gray-600"></td>
-                        <td className="px-4 py-3"></td>
-                        <td className="px-4 py-3"></td>
-                        <td className="px-4 py-3"></td>
-                      </>
-                    )}
-                    
-                    {/* Black's move */}
-                    {blackMove ? (
-                      <>
-                        <td className="px-4 py-3 whitespace-nowrap text-sm font-semibold border-l border-gray-300 dark:border-gray-600">
-                          <span className={`px-2 py-1 rounded text-xs font-semibold ${getMoveQualityColor(blackMove.moveQuality)}`}>
-                            <Figurines>{blackMove.move}</Figurines>
-                          </span>
-                        </td>
-                        <td className="px-4 py-3 whitespace-nowrap text-sm text-gray-500">
-                          <Figurines>{blackMove.bestMove || '-'}</Figurines>
-                        </td>
-                        <td className="px-4 py-3 whitespace-nowrap text-sm font-mono">
-                          {formatEval(blackMove.evaluation)}
-                        </td>
-                        <td className="px-4 py-3 whitespace-nowrap text-sm">
-                          <span className={`font-semibold ${getLossTextColor(blackMove.moveQuality)}`} title={gradedNote(blackMove)}>
-                            {blackMove.centipawnLoss}
-                          </span>
-                        </td>
-                      </>
-                    ) : (
-                      <>
-                        <td className="px-4 py-3 border-l border-gray-300 dark:border-gray-600"></td>
-                        <td className="px-4 py-3"></td>
-                        <td className="px-4 py-3"></td>
-                        <td className="px-4 py-3"></td>
-                      </>
-                    )}
+                    {moveCells(pair.white)}
+                    {moveCells(pair.black)}
                   </tr>
-                );
-              });
+                  {notePanel(pair.white)}
+                  {notePanel(pair.black)}
+                </Fragment>
+              ));
             })()}
           </tbody>
         </table>

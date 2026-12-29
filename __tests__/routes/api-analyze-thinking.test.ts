@@ -692,6 +692,20 @@ describe('POST /api/games/analyze-thinking — entry order', () => {
     expect(await analysedIds([a, b])).toEqual([5, 10]);
   });
 
+  it('leaves out questions written after the game for blog readers: there is no thinking from the game to review', async () => {
+    const question = { ...thoughtEntry, id: 9, timestamp: '2026-03-10T10:30:00.000', content: 'What did I play?', addedAfterGame: true };
+    mockGetJournal.mockResolvedValue([{ ...late }, { ...question }, { ...early }]);
+    const ids: number[] = [];
+    for (let entryIndex = 0; entryIndex < 3; entryIndex++) {
+      mockSaveEntry.mockClear();
+      await POST(makeReq({ gameId: gameA.id, entryIndex }));
+      ids.push(...mockSaveEntry.mock.calls.map(call => call[0].id));
+    }
+    expect(ids).toEqual([1, 3]);
+    const counted = await GET(new NextRequest(`http://localhost/api/games/analyze-thinking?gameId=${gameA.id}`));
+    expect((await counted.json()).total).toBe(2);
+  });
+
   it('treats an index past the end as finished instead of failing', async () => {
     mockGetJournal.mockResolvedValue([{ ...early }]);
     const res = await POST(makeReq({ gameId: gameA.id, entryIndex: 7 }));

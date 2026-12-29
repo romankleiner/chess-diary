@@ -26,6 +26,9 @@ export interface JournalEntry {
   fen?: string;
   myMove?: string;
   opponentLastMove?: string; // SAN of the opponent's last move at time of entry (e.g. "Na4")
+  /** Written after the game, on a move with no comment, as a question for blog
+   *  readers (POST /api/games/[id]/questions). Left out of AI analysis. */
+  addedAfterGame?: boolean;
   image?: string; // base64 encoded image
 
   // Only present when entryType === 'post_game_summary'

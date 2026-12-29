@@ -570,6 +570,43 @@ describe('POST /api/games/[id]/blog-post — plyIndex', () => {
   });
 });
 
+// ─── Questions written after the game ─────────────────────────────────────────
+// gameA.pgn = '1. e4 e5 2. Nf3 Nc6' → plies: 0=e4, 1=e5, 2=Nf3, 3=Nc6
+
+describe('POST /api/games/[id]/blog-post — questions written after the game', () => {
+  beforeEach(() => {
+    mockGetGame.mockResolvedValue(gameA);
+  });
+
+  // As POST /api/games/[id]/questions saves one: on move 1, written long after
+  const question = {
+    ...thoughtEntry,
+    id: 3001,
+    content: 'How did I open?',
+    moveNumber: 1,
+    moveNotation: 'e4',
+    myMove: 'e4',
+    fen: 'rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1',
+    timestamp: '2026-12-29T09:00:00.000Z',
+    addedAfterGame: true,
+  };
+
+  it('puts the question at its move, ahead of thoughts written before it on later moves', async () => {
+    mockGetJournal.mockResolvedValue([moveEntry, question]);
+    const { sections } = await (await POST(makeReq(), params(gameA.id))).json();
+    expect(sections.map((s: { plyIndex: number }) => s.plyIndex)).toEqual([0, 2]);
+    expect(sections[0]).toMatchObject({ thinking: 'How did I open?', addedAfterGame: true, header: 'Move 1: e4' });
+    expect(sections[1].addedAfterGame).toBe(false);
+  });
+
+  it('leaves the thoughts from the game where they were', async () => {
+    const early = { ...moveEntry, id: 1, moveNumber: 1, moveNotation: 'e4', timestamp: '2026-03-10T09:00:00.000Z' };
+    mockGetJournal.mockResolvedValue([moveEntry, early]);
+    const { sections } = await (await POST(makeReq(), params(gameA.id))).json();
+    expect(sections.map((s: { plyIndex: number }) => s.plyIndex)).toEqual([0, 2]);
+  });
+});
+
 // ─── Summary from the user's post-game entry ──────────────────────────────────
 
 describe('POST /api/games/[id]/blog-post — summary', () => {

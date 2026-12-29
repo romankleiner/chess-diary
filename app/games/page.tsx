@@ -45,6 +45,8 @@ export default function GamesPage() {
   const [analyzingThinking, setAnalyzingThinking] = useState<string | null>(null);
   const [thinkingProgress, setThinkingProgress] = useState<{ current: number; total: number } | null>(null);
   const [gamesWithEntries, setGamesWithEntries] = useState<Set<string>>(new Set());
+  // Games with thoughts from the game itself, which AI analysis reviews (not only questions written after it)
+  const [gamesWithThoughts, setGamesWithThoughts] = useState<Set<string>>(new Set());
   // Games with at least one AI review, whose button offers to do it again
   const [gamesWithAiReviews, setGamesWithAiReviews] = useState<Set<string>>(new Set());
   // Whether the journal could be read, so it is known which games have entries
@@ -125,6 +127,11 @@ export default function GamesPage() {
       );
       setExistingSummaries(withSummaries);
       setGamesWithEntries(withEntries);
+      setGamesWithThoughts(new Set(
+        entries
+          .filter(e => e.gameId && !e.addedAfterGame)
+          .map(e => String(e.gameId))
+      ));
       setGamesWithAiReviews(new Set(entries.filter(e => e.hasAiReview).map(e => String(e.gameId))));
       setEntriesKnown(journalResponse.ok);
     } catch (error) {
@@ -471,6 +478,7 @@ export default function GamesPage() {
                   ))}
                   {game.result !== null && game.analysisCompleted && gamesWithEntries.has(game.id) && (
                     <>
+                      {gamesWithThoughts.has(game.id) && (
                       <button
                         onClick={() => analyzeThinking(game.id)}
                         disabled={analyzingThinking === game.id}
@@ -487,6 +495,7 @@ export default function GamesPage() {
                           '🧠 Analyze Thinking'
                         )}
                       </button>
+                      )}
                       {game.analysisCompleted && !existingSummaries.has(game.id) && (
                         <button
                           onClick={() => openPostGameSummary(game)}

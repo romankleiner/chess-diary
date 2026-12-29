@@ -193,14 +193,16 @@ function logPromptToFile(entryId: string, prompt: string) {
 /**
  * A game's journal entries in the order the analysis walks them: entryIndex is
  * a position in this list. Only this game's entries, without their pasted
- * images: the whole journal is tens of megabytes, almost all images.
+ * images: the whole journal is tens of megabytes, almost all images. Questions
+ * written after the game for blog readers are left out: there is no thinking
+ * from the game in them to review.
  * The list is rebuilt on every request and Redis doesn't promise an order, so
  * it must be sorted the same way each time or entries get skipped or repeated.
  */
 async function loadGameEntries(gameId: string | number) {
   const id = entryGameId({ gameId });
   const entries = await getGamesJournal([id]);
-  return entries.filter(e => entryGameId(e) === id).sort(byTimestampThenId);
+  return entries.filter(e => entryGameId(e) === id && !e.addedAfterGame).sort(byTimestampThenId);
 }
 
 // GET ?gameId=… → { total }: how many entries a run will go through, so the

@@ -10,6 +10,7 @@ import { resolveGameDates } from '@/lib/game-dates';
 import { ratingsFromPgn } from '@/lib/players';
 import { recordVisit } from '@/lib/blog-visits-server';
 import { formatSanLine, uciLineToSan } from '@/lib/position-facts';
+import { anchorEntries, authorColor, commentEntries, inGameOrder, normSan } from '@/lib/entry-anchors';
 
 // Resolve which game a blog address opens, and whose it is, without requiring the
 // viewer to be signed in. `slug` is either a shared game's link token (lib/blog-link.ts),
@@ -58,17 +59,7 @@ interface MoveSection {
   engineEval: EngineEval | null;
   aiReview: string | null;
   postReview: string | null;
-}
-
-// Normalise SAN for comparison: strip check/mate/annotation symbols, lower-case.
-function normSan(s: string): string {
-  return s.replace(/[+#?!]/g, '').trim().toLowerCase();
-}
-
-// Normalise a FEN for position comparison: piece placement, side to move and
-// castling rights only (move counters and en-passant field vary by source).
-function fenKey(fen: string): string {
-  return fen.split(' ').slice(0, 3).join(' ');
+  addedAfterGame: boolean;          // a question written after the game, shown before the reader guesses
 }
 
 // ─── Handler ──────────────────────────────────────────────────────────────────
@@ -110,24 +101,21 @@ export async function POST(
       viewer: viewerId === ownerId ? 'owner' : 'visitor',
     });
 
-    const usernameLC = (username || '').toLowerCase();
-    const userColor: 'white' | 'black' =
-      usernameLC && game.white?.toLowerCase() === usernameLC ? 'white' : 'black';
+    const userColor = authorColor(game, username);
 
-    // ── Filter & sort entries chronologically ─────────────────────────────
+    // ── This game's entries, oldest first ─────────────────────────────────
 
     const gameEntries = journalEntries
       .filter((e: any) => e.gameId === gameId)
       .sort((a: any, b: any) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
 
     const summaryEntry = gameEntries.find((e: any) => e.entryType === 'post_game_summary');
-    const moveEntries  = gameEntries.filter((e: any) => e.entryType !== 'post_game_summary');
+    const moveEntries: any[] = commentEntries(gameEntries);
 
     // Parse the game PGN once so each entry can be anchored to its ply
     // (used by the client-side game walkthrough).
     let pgnSans: string[] = [];
-    let pgnFenKeys: string[] = []; // pgnFenKeys[p] = position before ply p
-    let pgnFens: string[] = [];     // full FENs for chess.js parsing
+    let pgnFens: string[] = [];     // pgnFens[p] = position before ply p
     // moveQualities[p] = the engine's verdict on ply p, which colours the move
     // list once the reader is past it
     let moveQualities: (MoveQualityKey | null)[] = [];
@@ -137,21 +125,22 @@ export async function POST(
         chess.loadPgn(game.pgn);
         const verbose = chess.history({ verbose: true });
         pgnSans    = verbose.map((m: any) => m.san as string);
-        pgnFenKeys = verbose.map((m: any) => fenKey(m.before as string));
         pgnFens    = verbose.map((m: any) => m.before as string);
         moveQualities = qualitiesByPly(analysis?.moves, verbose);
       }
     } catch { /* unparseable PGN → sections stay unanchored */ }
 
-    // Forward cursor for FEN-based anchoring: entries are chronological, so
-    // each anchor must come after the previous one (handles repeated positions).
-    let anchorCursor = 0;
+    // The ply each entry is about (lib/entry-anchors.ts), as the game review page marks them
+    const anchors = anchorEntries(
+      moveEntries,
+      pgnSans.map((san, p) => ({ san, fen: pgnFens[p] })),
+      userColor,
+    );
 
     // ── Build per-entry sections ──────────────────────────────────────────
 
-    const sections: MoveSection[] = moveEntries
-      .filter((e: any) => e.content?.trim())
-      .map((entry: any) => {
+    const sections: MoveSection[] = inGameOrder(moveEntries
+      .map((entry: any, i: number) => {
         const time     = entry.timestamp as string;
         const notation = entry.moveNotation || entry.myMove || '';
 
@@ -167,32 +156,7 @@ export async function POST(
           return `${months[d[1] - 1]} ${d[2]}, ${d[0]}`;
         })();
 
-        // Anchor the entry to its ply in the PGN. Prefer the explicit fullmove
-        // number when recorded; otherwise scan forward for the entry's FEN
-        // (the position the user was looking at before playing their move).
-        const plyIndex = (() => {
-          if (pgnSans.length === 0) return null;
-          if (entry.moveNumber && notation) {
-            const ply = (entry.moveNumber - 1) * 2 + (userColor === 'black' ? 1 : 0);
-            if (ply >= 0 && ply < pgnSans.length && normSan(pgnSans[ply]) === normSan(notation)) {
-              return ply;
-            }
-          }
-          if (entry.fen) {
-            const target = fenKey(entry.fen);
-            let fenOnly: number | null = null;
-            for (let p = anchorCursor; p < pgnFenKeys.length; p++) {
-              if (pgnFenKeys[p] !== target) continue;
-              if (!notation || normSan(pgnSans[p]) === normSan(notation)) return p;
-              if (fenOnly === null) fenOnly = p;
-            }
-            // Position found but the recorded SAN differs (e.g. a disambiguation
-            // typo like "R1c7" for "R3c7") → trust the PGN.
-            return fenOnly;
-          }
-          return null;
-        })();
-        if (plyIndex !== null) anchorCursor = plyIndex + 1;
+        const plyIndex = anchors[i];
 
         // The PGN is authoritative about what was actually played
         const playedSan = plyIndex !== null ? pgnSans[plyIndex] : (notation || null);
@@ -284,8 +248,9 @@ export async function POST(
           engineEval,
           aiReview:         entry.aiReview?.content  ?? null,
           postReview:       entry.postReview?.content ?? null,
+          addedAfterGame:   entry.addedAfterGame === true,
         };
-      });
+      }));
 
     // ── Build summary from the user's own post-game summary entry ─────────
     // No Claude call — use what the user actually wrote.

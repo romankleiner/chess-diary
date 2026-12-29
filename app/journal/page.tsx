@@ -33,6 +33,8 @@ interface JournalEntry {
   myMove?: string;
   opponentLastMove?: string;
   images?: string[];
+  /** A question for blog readers, written after the game on the game review page */
+  addedAfterGame?: boolean;
   postReview?: {
     content: string;
     timestamp: string;
@@ -1620,6 +1622,14 @@ export default function JournalPage() {
                                 {entry.moveNumber && entry.moveNotation && (
                                   <span className="font-semibold text-sm">
                                     Move {entry.moveNumber}: <Figurines>{entry.moveNotation}</Figurines>
+                                  </span>
+                                )}
+                                {entry.addedAfterGame && (
+                                  <span
+                                    className="ml-2 text-xs font-medium px-1.5 py-0.5 rounded bg-purple-100 text-purple-800 dark:bg-purple-800 dark:text-purple-100"
+                                    title="Written after the game on its review page. The blog asks it before readers guess the move."
+                                  >
+                                    ❓ Question for blog readers
                                   </span>
                                 )}
                               </div>

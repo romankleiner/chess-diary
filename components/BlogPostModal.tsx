@@ -32,7 +32,7 @@ function buildClipboardText(sections: MoveSection[], summary: string, pgn: strin
     lines.push(new Date(s.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
     lines.push('');
     if (s.opponentLastMove) lines.push(`Opponent played: ${s.opponentLastMove}`);
-    lines.push(s.thinking);
+    lines.push(s.addedAfterGame ? `Written after the game: ${s.thinking}` : s.thinking);
     if (s.moveNotation) lines.push(`Move played: ${s.moveNotation}`);
     if (s.engineEval) {
       lines.push(
@@ -99,7 +99,9 @@ function buildClipboardHtml(
       parts.push(`<p><img src="${esc(imgSrc)}" width="240" height="240" alt="Board position" /></p>`);
     }
 
-    parts.push(`<p><strong>💭 My thinking</strong></p>`);
+    parts.push(s.addedAfterGame
+      ? `<p><strong>❓ Written after the game</strong></p>`
+      : `<p><strong>💭 My thinking</strong></p>`);
     for (const para of s.thinking.split('\n')) {
       if (para.trim()) parts.push(`<p>${esc(para)}</p>`);
     }
