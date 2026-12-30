@@ -1,7 +1,12 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { isGameOver } from '@/lib/game-status';
+import { shortModelName } from '@/lib/model-catalog';
+import type { SuggestedField, SummarySuggestion } from '@/lib/summary-suggest';
+
+/** A little longer than the server's own deadline (maxDuration in the suggest route). */
+const SUGGEST_TIMEOUT_MS = 300_000;
 
 interface Statistics {
   totalMoves: number;
@@ -44,6 +49,74 @@ export default function PostGameSummaryForm({
   });
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState('');
+
+  // A suggested draft: put straight into the sections that were empty, and
+  // offered beside the ones that already had something written
+  const [suggesting, setSuggesting] = useState(false);
+  const [suggestError, setSuggestError] = useState('');
+  const [suggestedBy, setSuggestedBy] = useState<string | null>(null);
+  const [filled, setFilled] = useState<Set<SuggestedField>>(new Set());
+  const [offered, setOffered] = useState<Partial<SummarySuggestion>>({});
+  const [elapsed, setElapsed] = useState(0);
+  useEffect(() => {
+    if (!suggesting) return;
+    setElapsed(0);
+    const started = Date.now();
+    const timer = setInterval(() => setElapsed(Math.round((Date.now() - started) / 1000)), 1000);
+    return () => clearInterval(timer);
+  }, [suggesting]);
+
+  const handleSuggest = async () => {
+    setSuggesting(true);
+    setSuggestError('');
+    try {
+      const res = await fetch('/api/journal/post-game-summary/suggest', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ gameId }),
+        signal: AbortSignal.timeout(SUGGEST_TIMEOUT_MS),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.suggestion) throw new Error(data.error || `Server returned ${res.status}`);
+      const suggestion = data.suggestion as SummarySuggestion;
+      const nowFilled = new Set<SuggestedField>();
+      const nowOffered: Partial<SummarySuggestion> = {};
+      setReflections(prev => {
+        const next = { ...prev };
+        for (const key of Object.keys(suggestion) as SuggestedField[]) {
+          const text = suggestion[key]?.trim();
+          if (!text) continue;
+          if (!prev[key].trim()) {
+            next[key] = text;
+            nowFilled.add(key);
+          } else if (prev[key].trim() !== text) {
+            nowOffered[key] = text;
+          }
+        }
+        return next;
+      });
+      setFilled(nowFilled);
+      setOffered(nowOffered);
+      setSuggestedBy(typeof data.model === 'string' ? data.model : null);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      setSuggestError(
+        err instanceof DOMException && err.name === 'TimeoutError'
+          ? 'The suggestion took too long. Try a faster model or a lower effort in Settings.'
+          : message || 'Could not suggest a summary'
+      );
+    } finally {
+      setSuggesting(false);
+    }
+  };
+
+  const takeOffer = (key: SuggestedField, how: 'replace' | 'append') => {
+    const text = offered[key];
+    if (!text) return;
+    setReflections(prev => ({ ...prev, [key]: how === 'replace' ? text : `${prev[key].trimEnd()}\n${text}` }));
+    setOffered(prev => ({ ...prev, [key]: undefined }));
+    setFilled(prev => new Set(prev).add(key));
+  };
 
   const handleSave = async () => {
     setSaving(true);
@@ -151,9 +224,34 @@ export default function PostGameSummaryForm({
 
       {/* Reflection fields */}
       <div className="space-y-3">
-        <h3 className="text-sm font-semibold text-gray-700 dark:text-gray-300">
-          Your Reflections
-        </h3>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h3 className="text-sm font-semibold text-gray-700 dark:text-gray-300">
+            Your Reflections
+          </h3>
+          <button
+            type="button"
+            onClick={handleSuggest}
+            disabled={suggesting || saving}
+            title="Drafts each section from your comments on this game, the AI reviews, the engine's verdicts and your earlier summaries, with the model chosen for AI analysis"
+            className="text-sm px-3 py-1.5 rounded-lg bg-purple-600 hover:bg-purple-700 disabled:bg-purple-300 dark:disabled:bg-purple-900 text-white font-medium transition-colors"
+          >
+            {suggesting ? `✨ Reading your comments… ${elapsed}s` : suggestedBy ? '✨ Suggest again' : '✨ Suggest from my comments'}
+          </button>
+        </div>
+        {suggesting && (
+          <p className="text-xs text-gray-500 dark:text-gray-400">
+            Going through your comments on this game, the AI reviews and your earlier summaries for patterns. This can take a minute.
+          </p>
+        )}
+        {suggestError && (
+          <p role="alert" className="text-sm text-red-600 dark:text-red-400">{suggestError}</p>
+        )}
+        {suggestedBy && !suggesting && (
+          <p className="text-xs text-purple-700 dark:text-purple-300">
+            ✨ Drafted by {shortModelName(suggestedBy)} from your comments and earlier summaries. Edit it to your own words before saving.
+            {Object.values(offered).some(Boolean) && ' Where you had already written something, the suggestion is shown under it.'}
+          </p>
+        )}
 
         {[
           {
@@ -180,6 +278,9 @@ export default function PostGameSummaryForm({
           <div key={key}>
             <label className="block text-xs font-medium text-gray-600 dark:text-gray-400 mb-1">
               {label}
+              {filled.has(key) && (
+                <span className="ml-2 font-normal text-purple-600 dark:text-purple-300">✨ suggested</span>
+              )}
             </label>
             <textarea
               value={reflections[key]}
@@ -190,6 +291,23 @@ export default function PostGameSummaryForm({
               rows={5}
               className="w-full text-sm border border-gray-300 dark:border-gray-600 rounded-lg px-3 py-2 bg-white dark:bg-gray-800 text-gray-800 dark:text-gray-200 placeholder-gray-400 focus:outline-none focus:ring-2 focus:ring-blue-400 dark:focus:ring-blue-500 resize-none"
             />
+            {offered[key] && (
+              <div className="mt-1 rounded-lg border border-purple-200 dark:border-purple-800 bg-purple-50 dark:bg-purple-950/30 p-2 space-y-2">
+                <p className="text-xs font-medium text-purple-700 dark:text-purple-300">✨ Suggested</p>
+                <p className="text-sm text-gray-800 dark:text-gray-200 whitespace-pre-wrap">{offered[key]}</p>
+                <div className="flex gap-2 text-xs">
+                  <button type="button" onClick={() => takeOffer(key, 'replace')} className="px-2 py-1 rounded bg-purple-600 hover:bg-purple-700 text-white">
+                    Use instead
+                  </button>
+                  <button type="button" onClick={() => takeOffer(key, 'append')} className="px-2 py-1 rounded border border-purple-300 dark:border-purple-700 text-purple-700 dark:text-purple-300 hover:bg-purple-100 dark:hover:bg-purple-900">
+                    Add below mine
+                  </button>
+                  <button type="button" onClick={() => setOffered(prev => ({ ...prev, [key]: undefined }))} className="px-2 py-1 rounded text-gray-500 hover:text-gray-700 dark:hover:text-gray-300">
+                    Dismiss
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         ))}
       </div>

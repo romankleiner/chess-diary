@@ -29,6 +29,20 @@ describe('PostGameSummaryForm — sharing the blog', () => {
   });
 });
 
+describe('PostGameSummaryForm — suggestions', () => {
+  const html = render('win');
+
+  it('offers to suggest the reflections from my comments', () => {
+    expect(html).toContain('✨ Suggest from my comments');
+  });
+
+  it('starts with nothing suggested, and the sections empty', () => {
+    expect(html).not.toContain('✨ suggested');
+    expect(html).not.toContain('Drafted by');
+    expect(html.match(/<textarea[^>]*><\/textarea>/g)).toHaveLength(4);
+  });
+});
+
 describe('isGameOver', () => {
   it.each(['win', 'loss', 'draw', '1-0', '0-1', '1/2-1/2'])('a game with a result (%s) is over', result => {
     expect(isGameOver(result)).toBe(true);

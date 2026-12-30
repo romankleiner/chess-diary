@@ -29,6 +29,10 @@ export interface JournalEntry {
   /** Written after the game, on a move with no comment, as a question for blog
    *  readers (POST /api/games/[id]/questions). Left out of AI analysis. */
   addedAfterGame?: boolean;
+  /** My review of the move, written after the game */
+  postReview?: { content: string; timestamp?: string; type?: 'manual' | 'ai'; [key: string]: unknown };
+  /** The AI's review of my thinking (POST /api/games/analyze-thinking) */
+  aiReview?: { content: string; timestamp?: string; model?: string; [key: string]: unknown };
   image?: string; // base64 encoded image
 
   // Only present when entryType === 'post_game_summary'
