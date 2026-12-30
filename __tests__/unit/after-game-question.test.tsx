@@ -48,6 +48,24 @@ describe('A question written after the game, on the blog', () => {
     expect(solved).toContain('It worked.');
   });
 
+  it('shows my explanation in its own block once the reader guesses', () => {
+    const solved = renderToStaticMarkup(
+      <SectionBody section={section({ postReview: 'Central control before anything else.' })} phase="complete" />
+    );
+    expect(solved).toContain('Why the move was good');
+    expect(solved).toContain('Central control before anything else.');
+    // And not under the regular post-game label
+    expect(solved).not.toContain('My post-game analysis');
+  });
+
+  it('leaves a regular move\'s post-game analysis under its usual label', () => {
+    const solved = renderToStaticMarkup(
+      <SectionBody section={section({ addedAfterGame: false, postReview: 'In hindsight, Nc3 was neater.' })} phase="complete" />
+    );
+    expect(solved).toContain('My post-game analysis');
+    expect(solved).not.toContain('Why the move was good');
+  });
+
   it('leaves a thought from the game hidden until revealed, as before', () => {
     const during = renderToStaticMarkup(
       <GameWalkthrough pgn={PGN} userColor="white" sections={[section({ addedAfterGame: false, thinking: 'Centre first.' })]} />
@@ -116,5 +134,21 @@ describe('MoveNotePanel', () => {
   it('names a Black move with an ellipsis', () => {
     const html = renderToStaticMarkup(<MoveNotePanel {...props} ply={5} san="a6" thoughts={[]} question={null} />);
     expect(html).toContain('3... a6');
+  });
+
+  it('offers a second textarea to explain why the move is good', () => {
+    const html = renderToStaticMarkup(<MoveNotePanel {...props} thoughts={[]} question={null} />);
+    expect(html).toContain('Why the move was good');
+    // Two textareas: one for the question, one for the explanation
+    expect(html.match(/<textarea/g)?.length).toBe(2);
+  });
+
+  it('prefills the explanation when editing a question that already has one', () => {
+    const question = {
+      ...thought, id: 2, content: 'Where does the bishop go?', addedAfterGame: true,
+      postReview: { content: 'Bb5 pins the knight to a king on e8.' },
+    };
+    const html = renderToStaticMarkup(<MoveNotePanel {...props} thoughts={[]} question={question} />);
+    expect(html).toContain('Bb5 pins the knight to a king on e8.');
   });
 });

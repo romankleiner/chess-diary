@@ -62,6 +62,30 @@ describe('POST /api/games/[id]/questions — saving a question', () => {
     await post({ ply: 2, content: 'Q?' });
     expect(getGamesJournal).toHaveBeenCalledWith([gameA.id]);
   });
+
+  it('stores an optional explanation on postReview, shown after the reader guesses', async () => {
+    const response = await post({ ply: 2, content: 'Q?', answer: '  Nf3 develops with a tempo on the pawn.  ' });
+    const { entry } = await response.json();
+    expect(entry.postReview).toEqual({
+      content: 'Nf3 develops with a tempo on the pawn.',
+      timestamp: entry.timestamp,
+      type: 'manual',
+    });
+  });
+
+  it('leaves postReview off when no explanation is given', async () => {
+    const { entry } = await (await post({ ply: 2, content: 'Q?' })).json();
+    expect(entry.postReview).toBeUndefined();
+    const { entry: blank } = await (await post({ ply: 2, content: 'Q?', answer: '   ' })).json();
+    expect(blank.postReview).toBeUndefined();
+  });
+
+  it('refuses an explanation that is too long', async () => {
+    const response = await post({ ply: 2, content: 'Q?', answer: 'x'.repeat(MAX_QUESTION_LENGTH + 1) });
+    expect(response.status).toBe(400);
+    expect(saveJournalEntry).not.toHaveBeenCalled();
+    expect((await response.json()).error).toMatch(/explanation/i);
+  });
 });
 
 describe('POST /api/games/[id]/questions — what it refuses', () => {

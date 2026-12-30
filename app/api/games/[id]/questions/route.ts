@@ -19,6 +19,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     const body = await request.json().catch(() => null);
     const ply = body?.ply;
     const content = typeof body?.content === 'string' ? body.content.trim() : '';
+    const answer = typeof body?.answer === 'string' ? body.answer.trim() : '';
 
     if (!Number.isInteger(ply) || ply < 0) {
       return NextResponse.json({ error: 'Which move is the question about?' }, { status: 400 });
@@ -28,6 +29,9 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     }
     if (content.length > MAX_QUESTION_LENGTH) {
       return NextResponse.json({ error: `A question can be at most ${MAX_QUESTION_LENGTH} characters` }, { status: 400 });
+    }
+    if (answer.length > MAX_QUESTION_LENGTH) {
+      return NextResponse.json({ error: `An explanation can be at most ${MAX_QUESTION_LENGTH} characters` }, { status: 400 });
     }
 
     const [game, entries, username] = await Promise.all([
@@ -62,7 +66,7 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
     const move = plies[ply];
     const previous = ply > 0 ? plies[ply - 1] : null;
     const timestamp = getLocalTimestamp();
-    const entry = {
+    const entry: Record<string, unknown> = {
       id: Date.now(),
       date: timestamp.slice(0, 10),
       gameId: id,
@@ -78,6 +82,8 @@ export async function POST(request: NextRequest, { params }: { params: Promise<{
       timestamp,
       addedAfterGame: true,
     };
+    // Optional explanation of why the move is good, shown after the reader guesses
+    if (answer) entry.postReview = { content: answer, timestamp, type: 'manual' };
     await saveJournalEntry(entry);
     return NextResponse.json({ entry });
   } catch (error) {

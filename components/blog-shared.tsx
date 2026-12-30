@@ -216,7 +216,7 @@ export function renderProse(text: string, paragraphClass?: string, options: Pros
 // (as in the overall-summary card), cyan for the AI, amber for the post-game
 // review. `footer` holds secondary facts such as the move that was played.
 
-type CommentaryTone = 'thinking' | 'question' | 'ai' | 'postgame';
+type CommentaryTone = 'thinking' | 'question' | 'ai' | 'postgame' | 'answer';
 
 // Written out in full so Tailwind sees every class.
 const TONES: Record<CommentaryTone, {
@@ -249,6 +249,13 @@ const TONES: Record<CommentaryTone, {
     header: 'bg-amber-50 dark:bg-amber-900/30 border-amber-200 dark:border-amber-800',
     title:  'text-amber-800 dark:text-amber-300',
     footer: 'bg-amber-50/50 dark:bg-amber-900/20 border-amber-100 dark:border-amber-900/60',
+  },
+  answer: {
+    icon: '💡', label: 'Why the move was good',
+    box:    'border-emerald-200 dark:border-emerald-800 border-l-emerald-400 dark:border-l-emerald-500',
+    header: 'bg-emerald-50 dark:bg-emerald-900/30 border-emerald-200 dark:border-emerald-800',
+    title:  'text-emerald-800 dark:text-emerald-300',
+    footer: 'bg-emerald-50/50 dark:bg-emerald-900/20 border-emerald-100 dark:border-emerald-900/60',
   },
 };
 
@@ -291,6 +298,7 @@ export const ThinkingBlock = (props: CommentaryBlockProps) => <CommentaryBlock t
 export const QuestionBlock = (props: CommentaryBlockProps) => <CommentaryBlock tone="question" {...props} />;
 export const AiAnalysisBlock = (props: CommentaryBlockProps) => <CommentaryBlock tone="ai" {...props} />;
 export const PostGameBlock = (props: CommentaryBlockProps) => <CommentaryBlock tone="postgame" {...props} />;
+export const AnswerBlock = (props: CommentaryBlockProps) => <CommentaryBlock tone="answer" {...props} />;
 
 // ─── Inline PGN navigator ─────────────────────────────────────────────────────
 
@@ -715,8 +723,9 @@ export function MoveSectionCard({ section }: { section: MoveSection }) {
               <AiAnalysisBlock compact>{renderProse(section.aiReview)}</AiAnalysisBlock>
             )}
 
-            {/* Post-game analysis — the engine's verdict leads, then my own words */}
-            {(section.postReview || section.engineEval) && (
+            {/* Post-game analysis — the engine's verdict leads, then my own words.
+                An after-game question's explanation gets its own block instead. */}
+            {(section.engineEval || (section.postReview && !section.addedAfterGame)) && (
               <PostGameBlock compact>
                 {section.engineEval && (
                   <div className="space-y-1">
@@ -739,8 +748,11 @@ export function MoveSectionCard({ section }: { section: MoveSection }) {
                     )}
                   </div>
                 )}
-                {section.postReview && renderProse(section.postReview, undefined, AUTHOR_WORDS)}
+                {section.postReview && !section.addedAfterGame && renderProse(section.postReview, undefined, AUTHOR_WORDS)}
               </PostGameBlock>
+            )}
+            {section.postReview && section.addedAfterGame && (
+              <AnswerBlock compact>{renderProse(section.postReview, undefined, AUTHOR_WORDS)}</AnswerBlock>
             )}
           </>
         )}
@@ -1001,7 +1013,9 @@ export function SectionBody({ section, phase }: {
       )}
 
       {solved && section.postReview && (
-        <PostGameBlock>{renderProse(section.postReview, undefined, AUTHOR_WORDS)}</PostGameBlock>
+        section.addedAfterGame
+          ? <AnswerBlock>{renderProse(section.postReview, undefined, AUTHOR_WORDS)}</AnswerBlock>
+          : <PostGameBlock>{renderProse(section.postReview, undefined, AUTHOR_WORDS)}</PostGameBlock>
       )}
     </>
   );

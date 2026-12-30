@@ -3,6 +3,7 @@
 import { useState } from 'react';
 import { Figurines } from '@/components/Figurines';
 import { MAX_QUESTION_LENGTH, normSan } from '@/lib/entry-anchors';
+import { getLocalTimestamp } from '@/lib/timestamps';
 
 /** A journal entry as the game review page has it: without its images. */
 export interface NoteEntry {
@@ -17,6 +18,9 @@ export interface NoteEntry {
   myMove?: string | null;
   fen?: string | null;
   addedAfterGame?: boolean;
+  /** For an after-game question, the author's own explanation of the move, shown
+   *  after the reader guesses. Stored in the same place as any post-game review. */
+  postReview?: { content?: string; timestamp?: string; type?: string; [key: string]: unknown } | null;
 }
 
 /**
@@ -50,26 +54,35 @@ export function MoveNotePanel({ gameId, ply, san, thoughts, question, onSaved, o
   onClose: () => void;
 }) {
   const [text, setText] = useState(question?.content ?? '');
+  const [answer, setAnswer] = useState(question?.postReview?.content ?? '');
   const [busy, setBusy] = useState<'saving' | 'deleting' | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const moveLabel = `${Math.floor(ply / 2) + 1}${ply % 2 === 0 ? '.' : '...'} ${san}`;
-  const unchanged = text.trim() === (question?.content ?? '').trim();
+  const unchanged =
+    text.trim() === (question?.content ?? '').trim() &&
+    answer.trim() === (question?.postReview?.content ?? '').trim();
 
   const save = async () => {
     setBusy('saving');
     setError(null);
+    const trimmedAnswer = answer.trim();
     try {
       const response = question
         ? await fetch(`/api/journal/${question.id}`, {
             method: 'PUT',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ content: text.trim() }),
+            body: JSON.stringify({
+              content: text.trim(),
+              postReview: trimmedAnswer
+                ? { ...(question.postReview ?? {}), content: trimmedAnswer, timestamp: getLocalTimestamp(), type: 'manual' }
+                : null,
+            }),
           })
         : await fetch(`/api/games/${encodeURIComponent(gameId)}/questions`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ ply, content: text.trim() }),
+            body: JSON.stringify({ ply, content: text.trim(), answer: trimmedAnswer || undefined }),
           });
       const data = await response.json().catch(() => ({}));
       if (!response.ok || !data.entry) throw new Error(data.error || `Server returned ${response.status}`);
@@ -141,6 +154,25 @@ export function MoveNotePanel({ gameId, ply, san, thoughts, question, onSaved, o
               ⚠ The question names the move (<Figurines>{san}</Figurines>), so readers would see the answer before they guess.
             </p>
           )}
+
+          <div>
+            <label htmlFor={`answer-${ply}`} className="text-xs font-semibold uppercase tracking-wider text-emerald-700 dark:text-emerald-300">
+              💡 Why the move was good (optional)
+            </label>
+            <p className="text-gray-500 dark:text-gray-400 mt-0.5">
+              Shown after the reader guesses, next to the engine&apos;s verdict. Leave it blank to let the engine speak for itself.
+            </p>
+          </div>
+          <textarea
+            id={`answer-${ply}`}
+            value={answer}
+            onChange={e => setAnswer(e.target.value)}
+            maxLength={MAX_QUESTION_LENGTH}
+            rows={4}
+            placeholder="A sacrifice opens the file against the king: after Rxf7 Kxf7, Qh5+ picks up the bishop and I'm winning."
+            className="w-full px-3 py-2 border border-gray-300 dark:border-gray-600 rounded-lg bg-white dark:bg-gray-800 text-gray-900 dark:text-gray-100 focus:outline-none focus:ring-2 focus:ring-emerald-400"
+          />
+
           {error && <p role="alert" className="text-red-600 dark:text-red-400">{error}</p>}
           <div className="flex gap-2 flex-wrap">
             <button
