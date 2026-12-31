@@ -55,11 +55,16 @@ export async function GET(request: NextRequest) {
 
     // Only the entries asked for are read: the whole journal, with its inline
     // base64 images, takes many seconds. A gameId filter is inherently all-time.
-    const entries = gameId
+    const raw = gameId
       ? await getGameJournal(gameId)
       : startDate && endDate
         ? await getJournalByDate(startDate, endDate)
         : await getJournal();
+
+    // Questions written after the game for blog readers live on the game's review
+    // page and on the blog, but not in the private journal: they are prompts for
+    // readers, not the author's own reflections.
+    const entries = raw.filter((e: { addedAfterGame?: boolean }) => !e.addedAfterGame);
 
     return NextResponse.json({ entries: await withDerivedFields(entries) });
   } catch (error) {

@@ -28,8 +28,12 @@ export async function GET(request: NextRequest) {
       getGames(),
     ]);
 
+    // Questions written after the game for blog readers are prompts for readers,
+    // not the author's own reflections, so they stay out of the exported journal.
+    const ownReflections = journalEntries.filter((e: { addedAfterGame?: boolean }) => !e.addedAfterGame);
+
     // Sorted chronologically (oldest first)
-    const inRange = [...journalEntries]
+    const inRange = [...ownReflections]
       .sort((a, b) => {
         const dateCompare = a.date.localeCompare(b.date);
         if (dateCompare !== 0) return dateCompare;

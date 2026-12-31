@@ -145,6 +145,13 @@ describe('GET /api/journal/export — JSON format', () => {
     expect(getJournal).not.toHaveBeenCalled();
   });
 
+  it('leaves out questions written after the game: they belong on the blog, not in the export', async () => {
+    const question = { ...thoughtEntry, id: 99, content: 'What was my move?', addedAfterGame: true };
+    mockGetJournal.mockResolvedValue([thoughtEntry, question]);
+    const { entries } = await (await GET(makeReq({ startDate: '2026-03-10', endDate: '2026-03-10' }))).json();
+    expect(entries.map((e: { id: number }) => e.id)).toEqual([thoughtEntry.id]);
+  });
+
   it('gives entries oldest first, whatever order they were read in', async () => {
     const at = (id: number, date: string, time: string) => ({ ...thoughtEntry, id, date, timestamp: `${date}T${time}:00.000Z` });
     mockGetJournal.mockResolvedValue([at(3, '2026-03-11', '08:00'), at(2, '2026-03-10', '12:00'), at(1, '2026-03-10', '09:00')]);

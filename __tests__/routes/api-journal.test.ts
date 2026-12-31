@@ -375,6 +375,20 @@ describe('GET /api/journal — filters', () => {
     mockGetJournal.mockResolvedValue([thoughtEntry, moveEntry]);
     expect(await get('startDate=2026-03-10')).toHaveLength(2);
   });
+
+  it('leaves out questions written after the game: they belong on the blog, not in the journal', async () => {
+    const question = { ...thoughtEntry, id: 99, content: 'What was my move?', addedAfterGame: true };
+    mockGetJournal.mockResolvedValue([thoughtEntry, question, moveEntry]);
+    const entries = await get('');
+    expect(entries.map((e: { id: number }) => e.id)).toEqual([thoughtEntry.id, moveEntry.id]);
+  });
+
+  it('leaves them out when filtering by game, too', async () => {
+    const question = { ...thoughtEntry, id: 99, content: 'What was my move?', addedAfterGame: true };
+    mockGetGameJournal.mockResolvedValue([thoughtEntry, question]);
+    const entries = await get('gameId=game-111');
+    expect(entries.map((e: { id: number }) => e.id)).toEqual([thoughtEntry.id]);
+  });
 });
 
 // ─── POST ─────────────────────────────────────────────────────────────────────
