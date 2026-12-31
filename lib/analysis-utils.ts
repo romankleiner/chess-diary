@@ -152,6 +152,22 @@ export function getMoveQuality(cpLoss: number): string {
   return 'blunder';
 }
 
+/**
+ * Where a centipawn loss is shown, clip it to this cap so a missed mate (stored
+ * around 10 000 cp) reads as "already-lost-the-game large" rather than as a
+ * number of pawns that doesn't exist. Ten pawns is far beyond the blunder
+ * threshold and beyond anything that could change how the move is understood.
+ * The stored loss is left alone; only the display number is clipped.
+ */
+export const CP_LOSS_DISPLAY_CAP = 1000;
+
+/** The centipawn loss as it should be shown, with a flag when the number is clipped. */
+export function displayCpLoss(cp: number): { value: number; clipped: boolean } {
+  if (!Number.isFinite(cp) || cp <= 0) return { value: 0, clipped: false };
+  if (cp <= CP_LOSS_DISPLAY_CAP) return { value: Math.round(cp), clipped: false };
+  return { value: CP_LOSS_DISPLAY_CAP, clipped: true };
+}
+
 interface StoredGradedMove {
   moveNumber?: unknown;
   color?: unknown;

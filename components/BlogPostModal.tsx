@@ -9,6 +9,7 @@ import {
   formatEval,
 } from '@/components/blog-shared';
 import type { AnalysisSummary, MoveQualityKey } from '@/lib/analysis-utils';
+import { displayCpLoss } from '@/lib/analysis-utils';
 import { blogPath, isBlogToken } from '@/lib/blog-link';
 import { PieceNotationProvider } from '@/components/Figurines';
 import { pieceNotation, type PieceNotation } from '@/lib/figurine';
@@ -35,8 +36,9 @@ function buildClipboardText(sections: MoveSection[], summary: string, pgn: strin
     lines.push(s.addedAfterGame ? `Written after the game: ${s.thinking}` : s.thinking);
     if (s.moveNotation) lines.push(`Move played: ${s.moveNotation}`);
     if (s.engineEval) {
+      const cp = displayCpLoss(s.engineEval.centipawnLoss);
       lines.push(
-        `Engine: ${s.engineEval.moveQuality} · ${s.engineEval.centipawnLoss} cp loss · eval ${formatEval(s.engineEval.evaluation)}`
+        `Engine: ${s.engineEval.moveQuality} · ${cp.value}${cp.clipped ? '+' : ''} cp loss · eval ${formatEval(s.engineEval.evaluation)}`
       );
     }
     if (s.aiReview) {
@@ -113,8 +115,9 @@ function buildClipboardHtml(
     if (s.engineEval) {
       const q = QUALITY_STYLE[s.engineEval.moveQuality];
       const label = q ? q.label : s.engineEval.moveQuality;
+      const cp = displayCpLoss(s.engineEval.centipawnLoss);
       parts.push(
-        `<p>Engine: <strong>${esc(label)}</strong> · ${s.engineEval.centipawnLoss} cp loss · eval ${esc(formatEval(s.engineEval.evaluation))}</p>`
+        `<p>Engine: <strong>${esc(label)}</strong> · ${cp.value}${cp.clipped ? '+' : ''} cp loss · eval ${esc(formatEval(s.engineEval.evaluation))}</p>`
       );
     }
 

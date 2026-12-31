@@ -2,10 +2,12 @@ import { describe, it, expect } from 'vitest';
 import {
   ACCURACY_SCALE_CP,
   ACCURACY_SHAPE,
+  CP_LOSS_DISPLAY_CAP,
   WIN_CURVE_STEEPNESS,
   accuracyFromMoves,
   calculateAccuracy,
   computeStatistics,
+  displayCpLoss,
   getMoveQuality,
   gradedCpLoss,
   moveAccuracy,
@@ -487,5 +489,32 @@ describe('the grade counts the graded loss', () => {
 
   it('and in the plain loss where a move has no graded one', () => {
     expect(accuracyFromMoves([{ color: 'white', centipawnLoss: 100 }], 'white')).toBe(calculateAccuracy([100]));
+  });
+});
+
+// ─── displayCpLoss ────────────────────────────────────────────────────────────
+
+describe('displayCpLoss', () => {
+  it('passes small and medium losses through unchanged', () => {
+    expect(displayCpLoss(0)).toEqual({ value: 0, clipped: false });
+    expect(displayCpLoss(25)).toEqual({ value: 25, clipped: false });
+    expect(displayCpLoss(500)).toEqual({ value: 500, clipped: false });
+    expect(displayCpLoss(CP_LOSS_DISPLAY_CAP)).toEqual({ value: CP_LOSS_DISPLAY_CAP, clipped: false });
+  });
+
+  it('clips the display when the loss is beyond the cap, as when a mate was missed', () => {
+    expect(displayCpLoss(CP_LOSS_DISPLAY_CAP + 1)).toEqual({ value: CP_LOSS_DISPLAY_CAP, clipped: true });
+    expect(displayCpLoss(9408)).toEqual({ value: CP_LOSS_DISPLAY_CAP, clipped: true });
+    expect(displayCpLoss(100000)).toEqual({ value: CP_LOSS_DISPLAY_CAP, clipped: true });
+  });
+
+  it('treats negative and non-finite inputs as zero', () => {
+    expect(displayCpLoss(-5)).toEqual({ value: 0, clipped: false });
+    expect(displayCpLoss(NaN)).toEqual({ value: 0, clipped: false });
+    expect(displayCpLoss(Infinity)).toEqual({ value: 0, clipped: false });
+  });
+
+  it('rounds a fractional loss', () => {
+    expect(displayCpLoss(42.6)).toEqual({ value: 43, clipped: false });
   });
 });

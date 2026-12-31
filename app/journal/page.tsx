@@ -10,6 +10,7 @@ import { formatPawnsFine } from '@/lib/position-eval';
 import { gameFilterGroups } from '@/lib/game-filter-groups';
 import { shortModelName } from '@/lib/model-catalog';
 import { prepareGame, resolveReviewMove } from '@/lib/review-eval';
+import { displayCpLoss } from '@/lib/analysis-utils';
 import { ReviewMoveSummary, type ReviewMoveLookup } from '@/components/ReviewMoveSummary';
 
 // Helper function to get current time in local timezone as ISO string
@@ -1959,7 +1960,10 @@ export default function JournalPage() {
                                     <span className="ml-2">
                                       · {formatPawnsFine(entry.postReview.evalAfter)}
                                       {entry.postReview.moveQuality && ` · ${entry.postReview.moveQuality}`}
-                                      {entry.postReview.centipawnLoss !== undefined && ` · ${entry.postReview.centipawnLoss} cp`}
+                                      {entry.postReview.centipawnLoss !== undefined && (() => {
+                                        const cp = displayCpLoss(entry.postReview.centipawnLoss);
+                                        return ` · ${cp.value}${cp.clipped ? '+' : ''} cp`;
+                                      })()}
                                     </span>
                                   )}
                                 </div>

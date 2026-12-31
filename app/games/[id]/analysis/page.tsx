@@ -3,7 +3,7 @@
 import { Fragment, useEffect, useMemo, useState } from 'react';
 import { useParams, useRouter } from 'next/navigation';
 import Link from 'next/link';
-import { getMoveQuality } from '@/lib/analysis-utils';
+import { displayCpLoss, getMoveQuality } from '@/lib/analysis-utils';
 import { countPlies, isGameOver } from '@/lib/game-status';
 import { bestMovesToSan } from '@/lib/position-facts';
 import { anchorEntries, authorColor, commentEntries, gamePlies, plyOf } from '@/lib/entry-anchors';
@@ -230,9 +230,17 @@ export default function GameAnalysisPage() {
         {formatEval(move.evaluation)}
       </td>
       <td className="px-4 py-3 whitespace-nowrap text-sm">
-        <span className={`font-semibold ${getLossTextColor(move.moveQuality)}`} title={gradedNote(move)}>
-          {move.centipawnLoss}
-        </span>
+        {(() => {
+          const shown = displayCpLoss(move.centipawnLoss);
+          const title = shown.clipped
+            ? `${move.centipawnLoss} cp (clipped — a mate missed)`
+            : gradedNote(move);
+          return (
+            <span className={`font-semibold ${getLossTextColor(move.moveQuality)}`} title={title}>
+              {shown.value}{shown.clipped ? '+' : ''}
+            </span>
+          );
+        })()}
       </td>
     </>
   ) : (

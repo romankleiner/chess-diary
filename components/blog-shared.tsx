@@ -24,7 +24,7 @@ import {
 import type { Ledger, PositionScore } from '@/lib/guess-score';
 import { ScoreBreakdown, ScoreCard, ScoreLegend, TriesLeft, formatPoints } from '@/components/blog-score';
 import type { ScoreRow } from '@/components/blog-score';
-import { MOVE_QUALITIES, getMoveQuality } from '@/lib/analysis-utils';
+import { MOVE_QUALITIES, displayCpLoss, getMoveQuality } from '@/lib/analysis-utils';
 import type { AnalysisSummary, MoveQualityKey, SideSummary } from '@/lib/analysis-utils';
 
 // react-chessboard uses browser drag APIs — must be client-only.
@@ -736,9 +736,10 @@ export function MoveSectionCard({ section }: { section: MoveSection }) {
                           · {section.engineEval.moveQuality}
                         </span>
                       )}
-                      {section.engineEval.centipawnLoss > 0 && (
-                        <span> · {section.engineEval.centipawnLoss} cp</span>
-                      )}
+                      {section.engineEval.centipawnLoss > 0 && (() => {
+                        const shown = displayCpLoss(section.engineEval.centipawnLoss);
+                        return <span> · {shown.value}{shown.clipped ? '+' : ''} cp</span>;
+                      })()}
                     </p>
                     {(section.engineEval.topLine ?? section.engineEval.bestMoveSan) && (
                       <p className="text-sm text-gray-600 dark:text-gray-400">
@@ -938,6 +939,7 @@ export function MoveChips({ game, fromPly, toPly, viewIdx, goTo, guessPly, guess
 function EvalCallout({ engineEval, color }: { engineEval: EngineEval; color: 'white' | 'black' }) {
   const quality = QUALITY_STYLE[engineEval.moveQuality] ?? null;
   const lost    = engineEval.centipawnLoss;
+  const shown   = displayCpLoss(lost);
   // Only present when my move wasn't the engine's top move. Older analyses have
   // no stored line, in which case the best move on its own is shown.
   const topLine = engineEval.topLine ?? engineEval.bestMoveSan ?? null;
@@ -967,8 +969,12 @@ function EvalCallout({ engineEval, color }: { engineEval: EngineEval; color: 'wh
       <div className="flex items-baseline justify-between gap-3 text-base border-t border-gray-200 dark:border-gray-700 pt-2.5">
         <span className="text-gray-600 dark:text-gray-400">My move vs. the engine&apos;s best</span>
         {lost > 0 ? (
-          <span className={`font-mono font-semibold ${quality?.color ?? 'text-gray-700 dark:text-gray-300'}`}>
-            −{(lost / 100).toFixed(2)} <span className="font-normal">({lost} cp)</span>
+          <span
+            className={`font-mono font-semibold ${quality?.color ?? 'text-gray-700 dark:text-gray-300'}`}
+            title={shown.clipped ? `${lost} cp (clipped — a mate missed)` : undefined}
+          >
+            −{(shown.value / 100).toFixed(2)}{shown.clipped ? '+' : ''}{' '}
+            <span className="font-normal">({shown.value}{shown.clipped ? '+' : ''} cp)</span>
           </span>
         ) : (
           <span className="font-mono font-semibold text-green-600 dark:text-green-400">
