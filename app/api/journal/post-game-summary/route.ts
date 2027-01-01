@@ -4,6 +4,12 @@ import { computeStatistics } from '@/lib/analysis-utils';
 import { getLocalTimestamp } from '@/lib/timestamps';
 import { clearBlogDirectoryCache } from '@/lib/blog-directory-server';
 import { isGameOver } from '@/lib/game-status';
+import {
+  SHARE_THRESHOLD_SETTING,
+  buildCandidateMaterial,
+  parseShareThreshold,
+  scoreBloggability,
+} from '@/lib/blog-suggest';
 
 /** The game's post-game summary, if it has one: read from that game's image-free copies, not the whole journal. */
 async function findSummary(gameId: string) {
@@ -38,12 +44,17 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: 'gameId required' }, { status: 400 });
     }
 
-    const [existing, game, gameAnalysis, username] = await Promise.all([
-      findSummary(gameId),
+    const [entries, game, gameAnalysis, username, shareSetting] = await Promise.all([
+      getGamesJournal([String(gameId)]),
       getGame(gameId),
       getAnalysis(gameId),
       getSetting('chesscom_username'),
+      getSetting(SHARE_THRESHOLD_SETTING),
     ]);
+
+    // The game's post-game summary, if it has one (read from the same entries
+    // the score is built from, rather than fetched again)
+    const existing = entries.find(e => e.entryType === 'post_game_summary') ?? null;
 
     // Prevent duplicates
     if (existing) {
@@ -91,22 +102,37 @@ export async function POST(request: NextRequest) {
 
     await saveJournalEntry(entry);
 
-    // The summary means the review is finished, so the game's blog is ready:
-    // share it, which lists it in the author's directory too. Only on creation
-    // -- editing the summary later never re-shares a game the author un-shared.
-    // A failure here leaves the summary saved; "Share link" still works.
+    // The summary means the review is finished, so the game's blog is ready —
+    // but it is shared only when the game is worth sharing: the same score the
+    // blog suggestions are ranked with, against the threshold set in Settings
+    // (only strong games by default; 'off' never shares automatically). Only
+    // on creation — editing the summary later never re-shares a game the author
+    // un-shared. A failure here leaves the summary saved; "Share link" still
+    // works, and so does sharing from the game's blog post.
     let published = false;
+    let share: { score: number; threshold: number | null } | null = null;
     if (game && isGameOver(game.result)) {
-      try {
-        await publishBlog(gameId);
-        clearBlogDirectoryCache();
-        published = true;
-      } catch (error) {
-        console.error('Error publishing the blog after a post-game summary:', error);
+      const threshold = parseShareThreshold(shareSetting);
+      const score = scoreBloggability(
+        buildCandidateMaterial(game, entries, gameAnalysis, username?.toLowerCase() || ''),
+      );
+      share = { score: Math.round(score.total), threshold };
+      if (threshold !== null && score.total >= threshold) {
+        try {
+          await publishBlog(gameId);
+          clearBlogDirectoryCache();
+          published = true;
+        } catch (error) {
+          console.error('Error publishing the blog after a post-game summary:', error);
+        }
+      } else {
+        console.log(
+          `[POST-GAME-SUMMARY] Game ${gameId} not auto-shared: score ${Math.round(score.total)} below threshold ${threshold === null ? '(auto-sharing off)' : threshold}`,
+        );
       }
     }
 
-    return NextResponse.json({ success: true, entry, published });
+    return NextResponse.json({ success: true, entry, published, share });
   } catch (error) {
     console.error('Error creating post-game summary:', error);
     return NextResponse.json({ error: 'Failed to create summary' }, { status: 500 });

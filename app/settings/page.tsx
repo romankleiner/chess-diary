@@ -34,6 +34,9 @@ interface Settings {
   /** '' (or unset) means the model's own default. */
   ai_reasoning_effort?: string;
   piece_notation?: PieceNotation;
+  /** The sharing bar: a game's minimum blog score to be worth sharing ('90'),
+   * '0' for every finished game, 'off' to decide each game yourself. */
+  blog_share_min_score?: string;
 }
 
 export default function SettingsPage() {
@@ -224,6 +227,33 @@ export default function SettingsPage() {
           </select>
           <p className="text-xs text-gray-500 mt-1">
             Higher depth = more accurate but slower analysis. Depth 10-12 is recommended.
+          </p>
+        </div>
+
+        {/* Blog sharing bar */}
+        <div>
+          <label htmlFor="blog-share-bar" className="block text-sm font-medium mb-2">
+            Blog sharing bar
+          </label>
+          <select
+            id="blog-share-bar"
+            value={settings.blog_share_min_score ?? '90'}
+            onChange={(e) => updateSetting('blog_share_min_score', e.target.value)}
+            className="w-full px-3 py-2 border border-gray-300 rounded-md dark:bg-gray-700 dark:border-gray-600"
+          >
+            <option value="90">Score 90+ — only the very best (default)</option>
+            <option value="75">Score 75+</option>
+            <option value="65">Score 65+</option>
+            <option value="50">Score 50+</option>
+            <option value="0">Every finished game</option>
+            <option value="off">Off — decide each game yourself</option>
+          </select>
+          <p className="text-xs text-gray-500 mt-1">
+            Games are scored for how good a blog post they would make (commented moves, learnings, the fight,
+            strong moves). A game scoring at least this is worth sharing: its blog is shared automatically
+            when its post-game summary is saved, and the Games page suggests sharing it. A shared game below
+            the bar is suggested for taking down. &ldquo;Off&rdquo; shares nothing automatically and suggests
+            nothing — every game is your call.
           </p>
         </div>
 

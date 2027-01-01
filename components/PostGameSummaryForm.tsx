@@ -29,8 +29,14 @@ interface PostGameSummaryFormProps {
   gameId: string;
   gameSnapshot: GameSnapshot | null;
   statistics: Statistics | null;
-  /** `published`: whether saving also shared the game's blog (it does once the game is over) */
-  onSaved: (entry: any, published: boolean) => void;
+  /** `published`: whether saving also shared the game's blog; `share`: the
+   * auto-share decision — the game's blog score and the threshold it was judged
+   * against, null when the game isn't over (nothing to decide) */
+  onSaved: (
+    entry: any,
+    published: boolean,
+    share: { score: number; threshold: number | null } | null,
+  ) => void;
   onCancel: () => void;
 }
 
@@ -129,7 +135,7 @@ export default function PostGameSummaryForm({
       });
       const data = await res.json();
       if (!res.ok) throw new Error(data.error || 'Failed to save');
-      onSaved(data.entry, data.published === true);
+      onSaved(data.entry, data.published === true, data.share ?? null);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to save summary');
     } finally {
@@ -140,6 +146,36 @@ export default function PostGameSummaryForm({
   const resultLabel = gameSnapshot?.result
     ? gameSnapshot.result.charAt(0).toUpperCase() + gameSnapshot.result.slice(1)
     : 'Unknown result';
+
+  // ── Is this game worth blogging? ─────────────────────────────────────────
+  // Asked for as the form opens, so by the time the author is writing their
+  // reflections they know whether the game is one for the blog. One small
+  // model call; if it can't be made, the banner just stays away.
+  const [assessment, setAssessment] = useState<{
+    score: number;
+    verdict: 'strong' | 'decent' | 'weak';
+    reason: string;
+  } | null>(null);
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch('/api/games/blog-suggestions', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ gameId }),
+          signal: AbortSignal.timeout(60000),
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!cancelled && res.ok && data.assessment) setAssessment(data.assessment);
+      } catch {
+        // The assessment is a nicety; the form works without it
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [gameId]);
 
   return (
     <div className="border-2 border-blue-400 rounded-xl bg-blue-50 dark:bg-blue-950/30 dark:border-blue-600 p-5 space-y-4">
@@ -170,6 +206,29 @@ export default function PostGameSummaryForm({
           ×
         </button>
       </div>
+
+      {/* Is this game one for the blog? */}
+      {assessment && (
+        <div
+          className={`rounded-lg p-3 border text-sm ${
+            assessment.verdict === 'strong'
+              ? 'bg-green-50 dark:bg-green-900/20 border-green-200 dark:border-green-800 text-green-800 dark:text-green-300'
+              : assessment.verdict === 'decent'
+                ? 'bg-blue-50 dark:bg-blue-900/20 border-blue-200 dark:border-blue-800 text-blue-800 dark:text-blue-300'
+                : 'bg-gray-50 dark:bg-gray-800 border-gray-200 dark:border-gray-700 text-gray-600 dark:text-gray-400'
+          }`}
+          role="note"
+        >
+          <span className="font-semibold">
+            {assessment.verdict === 'strong'
+              ? 'Worth blogging'
+              : assessment.verdict === 'decent'
+                ? 'Could be worth blogging'
+                : 'Not a strong blog candidate'}
+          </span>
+          {' '}({assessment.score}/100): {assessment.reason}
+        </div>
+      )}
 
       {/* Statistics */}
       {statistics && (

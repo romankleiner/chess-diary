@@ -52,39 +52,16 @@ export default function GamesPage() {
   // Whether the journal could be read, so it is known which games have entries
   const [entriesKnown, setEntriesKnown] = useState(false);
 
-  // Finished games of under five moves with nothing written about them (aborted or
-  // abandoned, typically) are left out of the list unless asked for
-  const [showVeryShort, setShowVeryShort] = useState(false);
-  const { kept, veryShort } = useMemo(
-    () => splitVeryShortGames(games, entriesKnown ? gamesWithEntries : null),
-    [games, gamesWithEntries, entriesKnown],
-  );
-  const listedGames = showVeryShort ? games : kept;
-
-  // ── Blog post state ────────────────────────────────────────────────────
-  const [showBlogModal, setShowBlogModal] = useState<string | null>(null);
-  const [blogGameData, setBlogGameData] = useState<{ opponent: string; result: string | null } | null>(null);
-  // ──────────────────────────────────────────────────────────────────────
-
-  // ── Post-game summary state ────────────────────────────────────────────
-  const [showSummaryForm, setShowSummaryForm] = useState<string | null>(null);
-  const [summaryGameData, setSummaryGameData] = useState<{
+  // ── Blog score state ─────────────────────────────────────────────────────
+  interface BlogScore {
     gameId: string;
-    gameSnapshot: { opponent: string; result: string; date: string; white: string; black: string };
-    statistics: null;
-  } | null>(null);
-  const [existingSummaries, setExistingSummaries] = useState<Set<string>>(new Set());
-  // ──────────────────────────────────────────────────────────────────────
-
-  // Ref to the analysis progress interval so it can be cleared on unmount
-  const analyzeIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  // Guard: don't start a new progress poll while one is still in flight
-  const pollInFlightRef = useRef(false);
-
-  const showToast = (message: string) => {
-    setToast({ message, show: true });
-    setTimeout(() => setToast({ message: '', show: false }), 3000);
-  };
+    score: number;
+    verdict: 'strong' | 'decent' | 'weak';
+    reason: string;
+    /** Already shared to the blog; already carrying a post-game summary */
+    shared?: boolean;
+    hasSummary?: boolean;
+  }
 
   const loadGames = async () => {
     setLoadError(null);
@@ -145,8 +122,66 @@ export default function GamesPage() {
     }
   };
 
+  // The bloggability score of every finished, analysed game, by game id — shown
+  // as an indicator on each game's card
+  const [blogScores, setBlogScores] = useState<Record<string, BlogScore>>({});
+  // The sharing bar those scores are judged against (Settings → "Blog sharing
+  // bar", 90 by default): at or above it a game is worth sharing, below it a
+  // shared one is worth taking down. Null — the bar is off, or not loaded yet —
+  // means no prompts, just the scores.
+  const [blogShareBar, setBlogShareBar] = useState<number | null>(null);
+
+  // Finished games of under five moves with nothing written about them (aborted or
+  // abandoned, typically) are left out of the list unless asked for
+  const [showVeryShort, setShowVeryShort] = useState(false);
+  const { kept, veryShort } = useMemo(
+    () => splitVeryShortGames(games, entriesKnown ? gamesWithEntries : null),
+    [games, gamesWithEntries, entriesKnown],
+  );
+  const listedGames = showVeryShort ? games : kept;
+
+  // ── Blog post state ────────────────────────────────────────────────────
+  const [showBlogModal, setShowBlogModal] = useState<string | null>(null);
+  const [blogGameData, setBlogGameData] = useState<{ opponent: string; result: string | null } | null>(null);
+  // ──────────────────────────────────────────────────────────────────────
+
+  // ── Post-game summary state ────────────────────────────────────────────
+  const [showSummaryForm, setShowSummaryForm] = useState<string | null>(null);
+  const [summaryGameData, setSummaryGameData] = useState<{
+    gameId: string;
+    gameSnapshot: { opponent: string; result: string; date: string; white: string; black: string };
+    statistics: null;
+  } | null>(null);
+  const [existingSummaries, setExistingSummaries] = useState<Set<string>>(new Set());
+  // ──────────────────────────────────────────────────────────────────────
+
+  // Ref to the analysis progress interval so it can be cleared on unmount
+  const analyzeIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  // Guard: don't start a new progress poll while one is still in flight
+  const pollInFlightRef = useRef(false);
+
+  const showToast = (message: string) => {
+    setToast({ message, show: true });
+    setTimeout(() => setToast({ message: '', show: false }), 3000);
+  };
+
   useEffect(() => {
     loadGames();
+    // The bloggability score of every finished, analysed game: deterministic,
+    // no model involved, so it loads with the page and the indicators just
+    // appear beside the games. A failure leaves the indicators off, that's all.
+    (async () => {
+      try {
+        const response = await fetch('/api/games/blog-suggestions', { signal: AbortSignal.timeout(30000) });
+        const data = await response.json().catch(() => ({}));
+        if (response.ok && Array.isArray(data.suggestions)) {
+          setBlogScores(Object.fromEntries(data.suggestions.map((s: BlogScore) => [s.gameId, s])));
+          setBlogShareBar(typeof data.shareThreshold === 'number' ? data.shareThreshold : null);
+        }
+      } catch (err) {
+        console.error('[FRONTEND] Error loading blog scores:', err);
+      }
+    })();
   }, []);
 
   // Clear the progress-poll interval when the component unmounts (e.g. the user
@@ -286,6 +321,32 @@ export default function GamesPage() {
     setShowSummaryForm(game.id);
   };
 
+  // Put a game's blog up (it becomes public, listed in the directory), or take
+  // it down again — the actions the score's suggestion offers
+  const shareGame = async (gameId: string) => {
+    try {
+      const response = await fetch(`/api/games/${gameId}/share`, { method: 'POST' });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || `Server returned ${response.status}`);
+      setBlogScores(prev => ({ ...prev, [gameId]: { ...prev[gameId], shared: true } }));
+      showToast('The game is now on your blog');
+    } catch (err) {
+      showToast(`Could not share the game: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const unshareGame = async (gameId: string) => {
+    try {
+      const response = await fetch(`/api/games/${gameId}/share`, { method: 'DELETE' });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || `Server returned ${response.status}`);
+      setBlogScores(prev => ({ ...prev, [gameId]: { ...prev[gameId], shared: false } }));
+      showToast('The game is no longer on your blog');
+    } catch (err) {
+      showToast(`Could not un-share the game: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
   if (loading) {
     return (
       <div className="max-w-4xl mx-auto p-6">
@@ -330,6 +391,8 @@ export default function GamesPage() {
           {fetching ? 'Fetching...' : 'Fetch from Chess.com'}
         </button>
       </div>
+
+
 
       {veryShort.length > 0 && (
         <p className="mb-4 text-sm text-gray-600 dark:text-gray-400">
@@ -381,12 +444,74 @@ export default function GamesPage() {
                           ✓ Analyzed (depth {game.analysisDepth ?? '?'})
                         </span>
                       )}
+                      {blogScores[game.id] && (
+                        <span
+                          title={`Blog score ${blogScores[game.id].score}/100 — ${blogScores[game.id].reason}`}
+                          className={`text-xs px-2 py-0.5 rounded-full whitespace-nowrap ${
+                            blogScores[game.id].verdict === 'strong'
+                              ? 'bg-purple-100 dark:bg-purple-900 text-purple-700 dark:text-purple-300'
+                              : blogScores[game.id].verdict === 'decent'
+                                ? 'bg-blue-100 dark:bg-blue-900 text-blue-700 dark:text-blue-300'
+                                : 'bg-gray-100 dark:bg-gray-700 text-gray-500 dark:text-gray-400'
+                          }`}
+                        >
+                          ✍ Blog {blogScores[game.id].score}/100
+                        </span>
+                      )}
                     </div>
                     <p className="text-sm text-gray-500 dark:text-gray-400 mt-0.5">
                       {new Date(game.date).toLocaleDateString()}
                     </p>
                   </div>
                 </div>
+
+                {/* The score's suggestion, against the sharing bar: share a game
+                    at or above it that isn't shared, take down a shared one
+                    below it */}
+                {(() => {
+                  const blogScore = blogScores[game.id];
+                  if (!blogScore || blogShareBar === null) return null;
+                  if (!blogScore.shared && blogScore.score >= blogShareBar) {
+                    return (
+                      <div className="mt-2 flex items-center gap-2 flex-wrap text-sm">
+                        <span className="text-green-700 dark:text-green-300">
+                          Worth sharing ({blogScore.score}/100)
+                        </span>
+                        {blogScore.hasSummary ? (
+                          <button
+                            onClick={() => shareGame(game.id)}
+                            className="px-3 py-1 bg-purple-600 hover:bg-purple-700 text-white rounded text-sm"
+                          >
+                            Share it
+                          </button>
+                        ) : (
+                          <button
+                            onClick={() => openPostGameSummary(game)}
+                            className="px-3 py-1 bg-purple-600 hover:bg-purple-700 text-white rounded text-sm"
+                          >
+                            Write summary
+                          </button>
+                        )}
+                      </div>
+                    );
+                  }
+                  if (blogScore.shared && blogScore.score < blogShareBar) {
+                    return (
+                      <div className="mt-2 flex items-center gap-2 flex-wrap text-sm">
+                        <span className="text-amber-700 dark:text-amber-300">
+                          Below your sharing bar ({blogScore.score}/100) — worth taking down?
+                        </span>
+                        <button
+                          onClick={() => unshareGame(game.id)}
+                          className="px-3 py-1 bg-gray-200 dark:bg-gray-700 hover:bg-gray-300 dark:hover:bg-gray-600 rounded text-sm"
+                        >
+                          Un-share
+                        </button>
+                      </div>
+                    );
+                  }
+                  return null;
+                })()}
 
                 {/* Analysis progress bar */}
                 {analyzing === game.id && analysisProgress && (
@@ -539,13 +664,15 @@ export default function GamesPage() {
               gameId={summaryGameData.gameId}
               gameSnapshot={summaryGameData.gameSnapshot}
               statistics={summaryGameData.statistics}
-              onSaved={(_entry, published) => {
+              onSaved={(_entry, published, share) => {
                 setExistingSummaries(prev => new Set([...prev, summaryGameData.gameId]));
                 setShowSummaryForm(null);
                 setSummaryGameData(null);
                 showToast(published
                   ? '🏁 Summary saved, and the game is now on your blog'
-                  : '🏁 Post-game summary saved to journal!');
+                  : share && share.threshold !== null
+                    ? `🏁 Summary saved — not shared automatically: blog score ${share.score}, below your ${share.threshold} threshold`
+                    : '🏁 Post-game summary saved to journal!');
               }}
               onCancel={() => {
                 setShowSummaryForm(null);

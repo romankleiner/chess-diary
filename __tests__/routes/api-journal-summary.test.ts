@@ -292,7 +292,12 @@ describe('POST /api/journal/post-game-summary — sharing the blog', () => {
     mockGetJournal.mockResolvedValue([]);
     mockGetGame.mockResolvedValue(gameA);
     mockGetAnalysis.mockResolvedValue(null);
-    mockGetSetting.mockResolvedValue('testuser');
+    // gameA has no analysis, so its blog score is 0: these tests are about the
+    // sharing mechanics, so every finished game shares (the threshold's own
+    // behaviour is covered in api-post-game-summary-autoshare.test.ts)
+    mockGetSetting.mockImplementation(async (key: string) =>
+      key === 'chesscom_username' ? 'testuser' : '0',
+    );
   });
 
   it('shares a finished game’s blog once its summary is saved, and says so', async () => {
